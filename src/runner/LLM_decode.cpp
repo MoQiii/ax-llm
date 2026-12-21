@@ -285,6 +285,8 @@ std::string LLM::Impl::Run(std::vector<unsigned short> &test_embed, int output_m
     last_run_decode_tps_ = -1.0f;
     last_run_prefill_tps_ = -1.0f;
     last_run_prefill_tokens_ = -1;
+    last_run_grammar_early_stop_ = false;
+    postprocess.reset_grammar_state();
 
     std::vector<int> prefill_grp_list;
     const int default_prefill_gid = prefill_grpids_.empty() ? 1 : prefill_grpids_.front();
@@ -746,7 +748,13 @@ std::string LLM::Impl::Run(std::vector<unsigned short> &test_embed, int output_m
                 if (hide_channel_markup) str = channel_filter.filter(str);
                 emit_stream_chunk(str, -1);
             }
-            if (output_max_token > 0 && (int)token_ids.size() >= output_max_token)
+            if (!b_hit_eos && postprocess.grammar_is_complete_and_terminal())
+            {
+                b_hit_eos = true;
+                last_finish_reason_ = "stop";
+                last_run_grammar_early_stop_ = true;
+            }
+            if (!b_hit_eos && output_max_token > 0 && (int)token_ids.size() >= output_max_token)
             {
                 b_hit_eos = true;
                 last_finish_reason_ = "length";
@@ -1141,6 +1149,13 @@ std::string LLM::Impl::Run(std::vector<unsigned short> &test_embed, int output_m
             if (hide_channel_markup) str = channel_filter.filter(str);
             emit_stream_chunk(str, tps);
         }
+        if (postprocess.grammar_is_complete_and_terminal())
+        {
+            b_hit_eos = true;
+            last_finish_reason_ = "stop";
+            last_run_grammar_early_stop_ = true;
+            break;
+        }
         if (output_max_token > 0 && (int)token_ids.size() >= output_max_token) { b_hit_eos = true; last_finish_reason_ = "length"; break; }
         if (_attr.runing_callback == nullptr) update_cqdm(&cqdm, kv_slot, "token", "");
     }
@@ -1203,9 +1218,12 @@ std::string LLM::Impl::Run(std::vector<unsigned short> &test_embed, int output_m
     ALOGN("hit eos,decode avg %.2f token/s\n", avg_decode_tps);
     if (generated_token_count >= 0)
     {
-        precompute_len = dense_decode_start + generated_token_count;
+        const int kv_committed = (last_run_grammar_early_stop_ && generated_token_count > 0)
+                                     ? (generated_token_count - 1)
+                                     : generated_token_count;
+        precompute_len = dense_decode_start + kv_committed;
         if ((has_vision_state && !vision_state.position_ids.empty()) || active_prefill_pos_start >= 0)
-            cached_mrope_next_pos = (int)decode_start + generated_token_count;
+            cached_mrope_next_pos = (int)decode_start + kv_committed;
         else
             cached_mrope_next_pos = -1;
     }
@@ -1580,7 +1598,7 @@ std::vector<Content> LLM::Impl::Run(std::vector<Content> history,
                 {
                     drop_linear_state_snapshots_after(keep);
                     clear_kv_cache_tail_range(keep, std::max(prev_kv, prev_tokens) + std::max(1, _attr.prefill_token_num));
-                    if (prev_tokens != keep) last_tokens_ids.resize((size_t)keep);
+                    if (prev_tokens != keep) { last_tokens_ids.resize((size_t)keep); uncommitted_generated_tail_ids_.clear(); }
                     if ((int)last_token_media_hashes_.size() > keep) last_token_media_hashes_.resize((size_t)keep);
                     if (precompute_len > keep) precompute_len = keep;
                     truncate_full_cache_slot_state(keep);
@@ -1601,6 +1619,7 @@ std::vector<Content> LLM::Impl::Run(std::vector<Content> history,
             if (prev_tokens != keep)
             {
                 last_tokens_ids.resize((size_t)keep);
+                uncommitted_generated_tail_ids_.clear();
             }
             if ((int)last_token_media_hashes_.size() > keep)
             {
@@ -1655,7 +1674,7 @@ std::vector<Content> LLM::Impl::Run(std::vector<Content> history,
             {
                 drop_linear_state_snapshots_after(keep);
                 clear_kv_cache_tail_range(keep, std::max(prev_kv, prev_tokens) + std::max(1, _attr.prefill_token_num));
-                if (prev_tokens != keep) last_tokens_ids.resize((size_t)keep);
+                if (prev_tokens != keep) { last_tokens_ids.resize((size_t)keep); uncommitted_generated_tail_ids_.clear(); }
                 if ((int)last_token_media_hashes_.size() > keep) last_token_media_hashes_.resize((size_t)keep);
                 if (precompute_len > keep) precompute_len = keep;
                 truncate_full_cache_slot_state(keep);
@@ -1690,6 +1709,7 @@ std::vector<Content> LLM::Impl::Run(std::vector<Content> history,
             if (prev_tokens != keep)
             {
                 last_tokens_ids.resize((size_t)keep);
+                uncommitted_generated_tail_ids_.clear();
             }
             if ((int)last_token_media_hashes_.size() > keep)
             {
@@ -1747,7 +1767,7 @@ std::vector<Content> LLM::Impl::Run(std::vector<Content> history,
             precompute_len = keep;
             offset = keep;
             tokens_diff.assign(new_tokens.begin() + keep, new_tokens.end());
-            if ((int)last_tokens_ids.size() > keep) last_tokens_ids.resize((size_t)keep);
+            if ((int)last_tokens_ids.size() > keep) { last_tokens_ids.resize((size_t)keep); uncommitted_generated_tail_ids_.clear(); }
             if ((int)last_token_media_hashes_.size() > keep) last_token_media_hashes_.resize((size_t)keep);
             truncate_full_cache_slot_state(keep);
             cached_mrope_next_pos = -1;
@@ -1862,9 +1882,16 @@ std::vector<Content> LLM::Impl::Run(std::vector<Content> history,
     last_history_media_turn_hashes_ = axllm::mm_prefix::build_history_media_turn_hashes(history, effective_media_inputs);
     last_tokens_ids = std::move(cached_prefix_tokens);
     last_tokens_ids.insert(last_tokens_ids.end(), tokens_diff.begin(), tokens_diff.end());
-    last_tokens_ids.insert(last_tokens_ids.end(), last_run_generated_token_ids.begin(), last_run_generated_token_ids.end());
+    const size_t gen_total = last_run_generated_token_ids.size();
+    const size_t gen_kv_committed = (last_run_grammar_early_stop_ && gen_total > 0) ? (gen_total - 1) : gen_total;
+    last_tokens_ids.insert(last_tokens_ids.end(),
+                           last_run_generated_token_ids.begin(),
+                           last_run_generated_token_ids.begin() + (std::ptrdiff_t)gen_kv_committed);
+    uncommitted_generated_tail_ids_.assign(
+        last_run_generated_token_ids.begin() + (std::ptrdiff_t)gen_kv_committed,
+        last_run_generated_token_ids.end());
     cur_token_media_hashes.resize(offset + tokens_diff.size(), 0);
-    cur_token_media_hashes.insert(cur_token_media_hashes.end(), last_run_generated_token_ids.size(), 0ULL);
+    cur_token_media_hashes.insert(cur_token_media_hashes.end(), gen_kv_committed, 0ULL);
     last_token_media_hashes_ = std::move(cur_token_media_hashes);
     // Chat-template normalization can make the returned history encode to a
     // different token stream than the raw stream consumed by the device. For

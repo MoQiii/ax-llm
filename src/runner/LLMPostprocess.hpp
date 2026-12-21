@@ -13,6 +13,7 @@
 #include "utils/json.hpp"
 #include "utils/sample_log.h"
 #include "SamplingRequest.hpp"
+#include "GrammarSampler.hpp"
 
 class LLMPostprocess
 {
@@ -224,6 +225,215 @@ private:
 
     bool enable_top_k_sampling = false;
     int top_k = 1;
+    int enable_top_k_flag_unused_ = 0;
+    std::shared_ptr<axllm::grammar::GrammarMatcher> active_grammar_;
+
+    int argmax_index_fp32_constrained(const std::vector<float> &logits, axllm::grammar::GrammarMatcher &gm)
+    {
+        const int n = (int)logits.size();
+        if (n <= 0) return 0;
+        const int best = argmax_index(logits);
+        if (gm.AcceptsToken(best))
+        {
+            gm.AcceptToken(best);
+            return best;
+        }
+        constexpr int kShortlist = 64;
+        struct Cand { float val; int id; };
+        Cand top[kShortlist];
+        int top_n = 0;
+        float min_top = -std::numeric_limits<float>::infinity();
+        int min_pos = 0;
+        for (int i = 0; i < n; ++i)
+        {
+            const float v = logits[(size_t)i];
+            if (!std::isfinite(v)) continue;
+            if (top_n < kShortlist)
+            {
+                top[top_n++] = {v, i};
+                if (top_n == kShortlist)
+                {
+                    min_pos = 0;
+                    for (int k = 1; k < kShortlist; ++k)
+                        if (top[k].val < top[min_pos].val) min_pos = k;
+                    min_top = top[min_pos].val;
+                }
+            }
+            else if (v > min_top)
+            {
+                top[min_pos] = {v, i};
+                min_pos = 0;
+                for (int k = 1; k < kShortlist; ++k)
+                    if (top[k].val < top[min_pos].val) min_pos = k;
+                min_top = top[min_pos].val;
+            }
+        }
+        std::sort(top, top + top_n, [](const Cand &a, const Cand &b) { return a.val > b.val; });
+        for (int k = 0; k < top_n; ++k)
+        {
+            if (gm.AcceptsToken(top[k].id))
+            {
+                gm.AcceptToken(top[k].id);
+                return top[k].id;
+            }
+        }
+
+        std::vector<int> order((size_t)n);
+        std::iota(order.begin(), order.end(), 0);
+        std::sort(order.begin(), order.end(), [&](int a, int b) {
+            return logits[(size_t)a] > logits[(size_t)b];
+        });
+        for (int id : order)
+        {
+            if (!std::isfinite(logits[(size_t)id])) continue;
+            if (gm.AcceptsToken(id))
+            {
+                gm.AcceptToken(id);
+                return id;
+            }
+        }
+        const int eos = gm.primary_eos_id();
+        return (eos >= 0 && eos < n) ? eos : best;
+    }
+
+    int argmax_index_bf16_constrained(const unsigned short *logits, int n, axllm::grammar::GrammarMatcher &gm)
+    {
+        if (!logits || n <= 0) return 0;
+        const int best = argmax_index_bf16(logits, n);
+        if (gm.AcceptsToken(best))
+        {
+            gm.AcceptToken(best);
+            return best;
+        }
+
+        constexpr int kShortlist = 64;
+        struct Cand { float val; int id; };
+        Cand top[kShortlist];
+        int top_n = 0;
+        float min_top = -std::numeric_limits<float>::infinity();
+        int min_pos = 0;
+        for (int i = 0; i < n; ++i)
+        {
+            if (pad_token_id >= 0 && i == pad_token_id) continue;
+            const float v = bfloat16(logits[i]).fp32();
+            if (top_n < kShortlist)
+            {
+                top[top_n++] = {v, i};
+                if (top_n == kShortlist)
+                {
+                    min_pos = 0;
+                    for (int k = 1; k < kShortlist; ++k)
+                        if (top[k].val < top[min_pos].val) min_pos = k;
+                    min_top = top[min_pos].val;
+                }
+            }
+            else if (v > min_top)
+            {
+                top[min_pos] = {v, i};
+                min_pos = 0;
+                for (int k = 1; k < kShortlist; ++k)
+                    if (top[k].val < top[min_pos].val) min_pos = k;
+                min_top = top[min_pos].val;
+            }
+        }
+        std::sort(top, top + top_n, [](const Cand &a, const Cand &b) { return a.val > b.val; });
+        for (int k = 0; k < top_n; ++k)
+        {
+            if (gm.AcceptsToken(top[k].id))
+            {
+                gm.AcceptToken(top[k].id);
+                return top[k].id;
+            }
+        }
+
+        std::vector<int> order((size_t)n);
+        std::iota(order.begin(), order.end(), 0);
+        std::sort(order.begin(), order.end(), [&](int a, int b) {
+            return bfloat16(logits[a]).fp32() > bfloat16(logits[b]).fp32();
+        });
+        for (int id : order)
+        {
+            if (pad_token_id >= 0 && id == pad_token_id) continue;
+            if (gm.AcceptsToken(id))
+            {
+                gm.AcceptToken(id);
+                return id;
+            }
+        }
+        const int eos = gm.primary_eos_id();
+        return (eos >= 0 && eos < n) ? eos : best;
+    }
+
+    int sample_filtered_constrained(const std::vector<float> &logits,
+                                    int top_k,
+                                    float top_p,
+                                    float min_p,
+                                    axllm::grammar::GrammarMatcher &gm)
+    {
+        if (logits.empty()) return 0;
+        std::vector<int> order(logits.size());
+        std::iota(order.begin(), order.end(), 0);
+        std::sort(order.begin(), order.end(), [&](int a, int b) {
+            return logits[(size_t)a] > logits[(size_t)b];
+        });
+
+        std::vector<int> valid_ids;
+        valid_ids.reserve((size_t)(top_k > 0 ? top_k : 128));
+        float max_valid_logit = -std::numeric_limits<float>::infinity();
+
+        for (int id : order)
+        {
+            const float lv = logits[(size_t)id];
+            if (!std::isfinite(lv)) continue;
+            // Once we have >= 64 valid candidates and logits have dropped > 20 below max_valid_logit
+            // (exp(-20) < 2.1e-9), remaining tail probability mass is negligible.
+            if (valid_ids.size() >= 64 && (max_valid_logit - lv) > 20.0f)
+                break;
+            if (gm.AcceptsToken(id))
+            {
+                if (valid_ids.empty()) max_valid_logit = lv;
+                valid_ids.push_back(id);
+                if (top_k > 0 && (int)valid_ids.size() >= top_k)
+                    break;
+            }
+        }
+
+        if (valid_ids.empty())
+        {
+            const int eos = gm.primary_eos_id();
+            return (eos >= 0 && eos < (int)logits.size()) ? eos : order[0];
+        }
+
+        std::vector<double> probs(valid_ids.size());
+        double sum = 0.0;
+        for (size_t i = 0; i < valid_ids.size(); ++i)
+        {
+            probs[i] = std::exp((double)logits[(size_t)valid_ids[i]] - (double)max_valid_logit);
+            sum += probs[i];
+        }
+        size_t keep = valid_ids.size();
+        if (top_p < 1.0f && sum > 0.0)
+        {
+            double cum = 0.0;
+            for (size_t i = 0; i < valid_ids.size(); ++i)
+            {
+                cum += probs[i] / sum;
+                if (cum >= top_p) { keep = i + 1; break; }
+            }
+        }
+        if (min_p > 0.0f && !probs.empty())
+        {
+            const double floor_p = (double)min_p * probs[0];
+            size_t k = 1;
+            while (k < keep && probs[k] >= floor_p) ++k;
+            keep = k;
+        }
+        std::discrete_distribution<size_t> dist(probs.begin(), probs.begin() + (std::ptrdiff_t)keep);
+        const int chosen = valid_ids[dist(rng())];
+        gm.AcceptToken(chosen);
+        return chosen;
+    }
+
     int pad_token_id = -1;
 
     EffectiveSampling resolve_effective_sampling() const
@@ -382,7 +592,23 @@ private:
         if (pad_token_id >= 0 && pad_token_id < (int)logits.size())
             logits[(size_t)pad_token_id] = -std::numeric_limits<float>::infinity();
 
-        if (eff.enable_top_p_sampling || eff.enable_top_k_sampling || eff.min_p > 0.0f || eff.enable_temperature)
+        const bool use_stochastic =
+            (eff.enable_top_p_sampling || eff.enable_top_k_sampling || eff.min_p > 0.0f || eff.enable_temperature);
+
+        if (active_grammar_ && active_grammar_->active())
+        {
+            if (use_stochastic)
+            {
+                return sample_filtered_constrained(logits,
+                                                   eff.enable_top_k_sampling ? eff.top_k : 0,
+                                                   eff.enable_top_p_sampling ? eff.top_p : 1.0f,
+                                                   eff.min_p,
+                                                   *active_grammar_);
+            }
+            return argmax_index_fp32_constrained(logits, *active_grammar_);
+        }
+
+        if (use_stochastic)
             return sample_filtered(logits,
                                    eff.enable_top_k_sampling ? eff.top_k : 0,
                                    eff.enable_top_p_sampling ? eff.top_p : 1.0f,
@@ -513,6 +739,31 @@ public:
         return true;
     }
 
+    void set_grammar_matcher(std::shared_ptr<axllm::grammar::GrammarMatcher> matcher)
+    {
+        active_grammar_ = std::move(matcher);
+    }
+
+    void clear_grammar_matcher()
+    {
+        active_grammar_.reset();
+    }
+
+    const std::shared_ptr<axllm::grammar::GrammarMatcher> &grammar_matcher() const
+    {
+        return active_grammar_;
+    }
+
+    void reset_grammar_state()
+    {
+        if (active_grammar_) active_grammar_->Reset();
+    }
+
+    bool grammar_is_complete_and_terminal() const
+    {
+        return active_grammar_ && active_grammar_->active() && active_grammar_->is_complete_and_terminal();
+    }
+
     int apply(std::vector<float> &logits, const std::vector<int> &history)
     {
         return apply_logits(logits, history, resolve_effective_sampling());
@@ -529,6 +780,8 @@ public:
             !eff.enable_top_k_sampling &&
             !eff.enable_temperature)
         {
+            if (active_grammar_ && active_grammar_->active())
+                return argmax_index_bf16_constrained(logits, n, *active_grammar_);
             return argmax_index_bf16(logits, n);
         }
 

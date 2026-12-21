@@ -234,6 +234,10 @@ struct LLM::Impl : public IKvSlotHost {
 
     std::vector<Content> last_history_snapshot;
     std::vector<int> last_tokens_ids;
+    std::vector<int> uncommitted_generated_tail_ids_;
+    bool last_run_grammar_early_stop_ = false;
+    std::shared_ptr<axllm::grammar::VocabByteTable> grammar_vocab_table_;
+    std::unordered_map<std::string, std::shared_ptr<const axllm::grammar::CompiledGrammar>> compiled_grammar_cache_;
     std::vector<uint64_t> last_token_media_hashes_;
     std::vector<uint64_t> last_history_media_turn_hashes_;
     std::vector<int> run_input_token_ids;
@@ -298,6 +302,7 @@ struct LLM::Impl : public IKvSlotHost {
     void slot_capture_decode_state(KvCacheSlot &s) override {
         s.last_history_snapshot = last_history_snapshot;
         s.last_tokens_ids = last_tokens_ids;
+        s.uncommitted_generated_tail_ids = uncommitted_generated_tail_ids_;
         s.last_token_media_hashes = last_token_media_hashes_;
         s.last_history_media_turn_hashes = last_history_media_turn_hashes_;
         s.precompute_len = precompute_len;
@@ -310,6 +315,7 @@ struct LLM::Impl : public IKvSlotHost {
         mark_device_kv_dirty();
         last_history_snapshot = s.last_history_snapshot;
         last_tokens_ids = s.last_tokens_ids;
+        uncommitted_generated_tail_ids_ = s.uncommitted_generated_tail_ids;
         last_token_media_hashes_ = s.last_token_media_hashes;
         last_history_media_turn_hashes_ = s.last_history_media_turn_hashes;
         precompute_len = s.precompute_len;
@@ -626,6 +632,57 @@ struct LLM::Impl : public IKvSlotHost {
     static std::string video_quality_reset_notice()
     {
         return "提示：为保证视频解析质量，本次视频请求已按新会话处理，未使用此前对话上下文。\n\n";
+    }
+
+    bool set_request_grammar(const std::string &gbnf, bool starts_in_thinking, std::string &err)
+    {
+        if (gbnf.empty())
+        {
+            postprocess.clear_grammar_matcher();
+            return true;
+        }
+        if (!tokenizer || _attr.tokens_embed_num <= 0)
+        {
+            err = "tokenizer/vocabulary not initialized for grammar constrained decoding";
+            return false;
+        }
+        if (!grammar_vocab_table_ || grammar_vocab_table_->vocab_size != _attr.tokens_embed_num)
+        {
+            grammar_vocab_table_ = axllm::grammar::VocabByteTable::Build(tokenizer, _attr.tokens_embed_num);
+        }
+
+        std::shared_ptr<const axllm::grammar::CompiledGrammar> cg;
+        auto it = compiled_grammar_cache_.find(gbnf);
+        if (it != compiled_grammar_cache_.end())
+        {
+            cg = it->second;
+        }
+        else
+        {
+            auto fresh = std::make_shared<axllm::grammar::CompiledGrammar>();
+            if (!axllm::grammar::GbnfCompiler::Compile(gbnf, *fresh, err))
+                return false;
+            if (compiled_grammar_cache_.size() >= 32)
+                compiled_grammar_cache_.clear();
+            compiled_grammar_cache_.emplace(gbnf, fresh);
+            cg = std::move(fresh);
+        }
+
+        const bool allow_channel = tokenizer_uses_hidden_channel_markup(_attr.tokenizer_type);
+        const bool effective_starts_in_think = !allow_channel && starts_in_thinking;
+        auto matcher = std::make_shared<axllm::grammar::GrammarMatcher>();
+        if (!matcher->Init(std::move(cg), grammar_vocab_table_, effective_starts_in_think, allow_channel))
+        {
+            err = "failed to initialize grammar state machine";
+            return false;
+        }
+        postprocess.set_grammar_matcher(std::move(matcher));
+        return true;
+    }
+
+    void clear_request_grammar()
+    {
+        postprocess.clear_grammar_matcher();
     }
 
     void MarkRequestStart()
@@ -1902,12 +1959,37 @@ struct LLM::Impl : public IKvSlotHost {
                key.find("minicpmv46") != std::string::npos;
     }
 
-    std::string cached_im_chat_generation_prompt() const
+    std::string cached_im_chat_assistant_prompt() const
     {
+        if (tokenizer)
+        {
+            const std::vector<Content> probe = {
+                {SYSTEM, TEXT, "S"},
+                {USER, TEXT, "U"},
+            };
+            const std::string without_gen = tokenizer->apply_chat_template(probe, false);
+            const std::string with_gen = tokenizer->apply_chat_template(probe, true);
+            if (!without_gen.empty() &&
+                with_gen.size() > without_gen.size() &&
+                with_gen.compare(0, without_gen.size(), without_gen) == 0)
+            {
+                return with_gen.substr(without_gen.size());
+            }
+        }
+        std::string fallback = "<|im_start|>assistant\n";
         const std::string key = key_of(_attr.tokenizer_type);
         if (key.find("minicpmv46") != std::string::npos)
-            return "<think>\n\n</think>\n\n";
-        return {};
+            fallback += "<think>\n\n</think>\n\n";
+        return fallback;
+    }
+
+    bool prompt_opens_unclosed_think_block() const
+    {
+        const std::string ap = cached_im_chat_assistant_prompt();
+        const size_t last_open = ap.rfind("<think>");
+        if (last_open == std::string::npos) return false;
+        const size_t last_close = ap.rfind("</think>");
+        return (last_close == std::string::npos) || (last_open > last_close);
     }
 
     bool has_new_media_input(const std::vector<::MediaInputs> &media_inputs, size_t append_start) const
@@ -2055,8 +2137,7 @@ struct LLM::Impl : public IKvSlotHost {
             suffix += history[i].data;
             suffix += "<|im_end|>\n";
         }
-        suffix += "<|im_start|>assistant\n";
-        suffix += cached_im_chat_generation_prompt();
+        suffix += cached_im_chat_assistant_prompt();
 
         std::vector<int> suffix_tokens = encode_text_without_tokenizer_prefix(suffix);
         if (suffix_tokens.empty()) return false;
@@ -2066,6 +2147,7 @@ struct LLM::Impl : public IKvSlotHost {
               describe_token_prefix(suffix_tokens, 8).c_str());
 
         new_tokens = last_tokens_ids;
+        new_tokens.insert(new_tokens.end(), uncommitted_generated_tail_ids_.begin(), uncommitted_generated_tail_ids_.end());
         new_tokens.insert(new_tokens.end(), suffix_tokens.begin(), suffix_tokens.end());
         return true;
     }
@@ -2127,6 +2209,7 @@ struct LLM::Impl : public IKvSlotHost {
             return false;
 
         new_tokens = last_tokens_ids;
+        new_tokens.insert(new_tokens.end(), uncommitted_generated_tail_ids_.begin(), uncommitted_generated_tail_ids_.end());
         const size_t close_start = new_tokens.size();
         new_tokens.insert(new_tokens.end(), close_tokens.begin(), close_tokens.end());
         const size_t tail_start = new_tokens.size();
@@ -2382,7 +2465,7 @@ struct LLM::Impl : public IKvSlotHost {
 
     void ResetKVCache()
     {
-        last_tokens_ids.clear(); last_token_media_hashes_.clear(); last_history_media_turn_hashes_.clear(); last_history_snapshot.clear(); run_input_token_ids.clear(); last_run_generated_token_ids.clear(); k_caches.clear(); v_caches.clear(); linear_state_snapshots_.clear(); precompute_len = 0; cached_mrope_next_pos = -1; active_prefill_pos_start = -1; active_token_pos_start = -1; reset_full_cache_slot_state();
+        last_tokens_ids.clear(); uncommitted_generated_tail_ids_.clear(); last_token_media_hashes_.clear(); last_history_media_turn_hashes_.clear(); last_history_snapshot.clear(); run_input_token_ids.clear(); last_run_generated_token_ids.clear(); k_caches.clear(); v_caches.clear(); linear_state_snapshots_.clear(); precompute_len = 0; cached_mrope_next_pos = -1; active_prefill_pos_start = -1; active_token_pos_start = -1; reset_full_cache_slot_state();
         decode_grpid = decode_grpids_.empty() ? 0 : decode_grpids_.back();
         _attr.prefill_grpid = prefill_grpids_.empty() ? 1 : prefill_grpids_.back();
         if (!_attr.prefill_max_kv_cache_num_grp.empty())

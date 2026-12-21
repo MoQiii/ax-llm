@@ -39,6 +39,7 @@
 #endif
 
 #include "runner/LLM.hpp"
+#include "runner/GrammarSampler.hpp"
 #include "runner/image/sd15_image_generator.hpp"
 #include "openai_api/server.hpp"
 #include "runner/utils/memory_utils.hpp"
@@ -1159,6 +1160,48 @@ int run_interactive_mode(ModelConfig &config)
             }
             continue;
         }
+        if (cmd == "/json")
+        {
+            std::string gerr;
+            const bool starts_think = g_llm.PromptOpensThinkingBlock();
+            if (!g_llm.SetRequestGrammar(axllm::grammar::JsonSchemaToGbnf::BuildJsonObjectGbnf(), starts_think, gerr))
+                printf("[grammar error] %s\n", gerr.c_str());
+            else
+                printf("[grammar] enabled json_object constrained decoding (use '/grammar off' to disable)\n");
+            fflush(stdout);
+            continue;
+        }
+        if (cmd.rfind("/schema ", 0) == 0)
+        {
+            const std::string schema_str = trim_copy(cmd.substr(8));
+            std::string gbnf, gerr;
+            try
+            {
+                auto schema_json = nlohmann::ordered_json::parse(schema_str);
+                if (!axllm::grammar::JsonSchemaToGbnf::CompileJsonSchema(schema_json, gbnf, gerr) ||
+                    !g_llm.SetRequestGrammar(gbnf, g_llm.PromptOpensThinkingBlock(), gerr))
+                {
+                    printf("[grammar error] %s\n", gerr.c_str());
+                }
+                else
+                {
+                    printf("[grammar] enabled json_schema constrained decoding (use '/grammar off' to disable)\n");
+                }
+            }
+            catch (const std::exception &e)
+            {
+                printf("[grammar error] invalid JSON schema: %s\n", e.what());
+            }
+            fflush(stdout);
+            continue;
+        }
+        if (cmd == "/grammar off")
+        {
+            g_llm.ClearRequestGrammar();
+            printf("[grammar] disabled\n");
+            fflush(stdout);
+            continue;
+        }
         if (cmd == "/pp")
         {
             ALOGI("history size: %zu", history.size());
@@ -1757,11 +1800,6 @@ static ThinkingMode resolve_chat_thinking_mode(const ModelConfig &config,
             return *mode;
     }
     return config.attr.generation_thinking_mode;
-}
-
-static bool should_emit_thinking_markup(ThinkingMode mode)
-{
-    return mode == ThinkingMode::Think;
 }
 
 static bool has_thinking_open_tag(const std::string &text)
@@ -3088,6 +3126,32 @@ int run_server_mode(const ModelConfig &config, int port)
                     provider->end();
                 };
 
+                struct GrammarOverrideGuard {
+                    LLM &llm;
+                    ~GrammarOverrideGuard() { llm.ClearRequestGrammar(); }
+                } grammar_guard{llm};
+
+                {
+                    std::string req_gbnf, grammar_err;
+                    if (!axllm::grammar::ResolveRequestGrammarGbnf(req.raw, req_gbnf, grammar_err))
+                    {
+                        ALOGW("Reject request grammar/response_format: %s", grammar_err.c_str());
+                        push_chat_error("invalid_request_error", grammar_err);
+                        return;
+                    }
+                    if (!req_gbnf.empty())
+                    {
+                        const bool starts_in_think =
+                            !req.is_completion && llm.PromptOpensThinkingBlock();
+                        if (!llm.SetRequestGrammar(req_gbnf, starts_in_think, grammar_err))
+                        {
+                            ALOGW("Failed to compile request grammar: %s", grammar_err.c_str());
+                            push_chat_error("invalid_request_error", grammar_err);
+                            return;
+                        }
+                    }
+                }
+
                 if (req.is_completion) {
                     // Legacy /v1/completions: continue the raw prompt (no chat template, reasoning split or tools).
                     const int max_out = resolve_chat_output_max_tokens(config, req, llm.getAttr()->max_token_len);
@@ -3236,11 +3300,11 @@ int run_server_mode(const ModelConfig &config, int port)
                 // reasoning_content split (vLLM reasoning parser) or, when disabled, the legacy
                 // <think> markup kept inside content.
                 const bool split_reasoning = config.server_reasoning_content;
-                const bool prompt_opens_think = request_thinking_mode == ThinkingMode::Think;
+                const bool prompt_opens_think = llm.PromptOpensThinkingBlock();
 
                 if (req.stream) {
                     bool streamed_any = false;
-                    const bool emit_thinking_markup = !split_reasoning && should_emit_thinking_markup(request_thinking_mode);
+                    const bool emit_thinking_markup = !split_reasoning && prompt_opens_think;
                     bool thinking_open_emitted = false;
                     std::string streamed_text;
                     ReasoningSplitter splitter(prompt_opens_think);
@@ -3380,7 +3444,7 @@ int run_server_mode(const ModelConfig &config, int port)
                         reasoning_text = std::move(parts.reasoning);
                         final_text = std::move(parts.content);
                     }
-                    else if (should_emit_thinking_markup(request_thinking_mode))
+                    else if (prompt_opens_think)
                     {
                         final_text = wrap_thinking_text_for_client(final_text);
                     }

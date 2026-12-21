@@ -142,11 +142,15 @@ public:
     LLaMaEmbedSelector *getEmbedSelector();
     void SetRequestSamplingOverride(const SamplingRequest &req);
     void ClearRequestSamplingOverride();
+    bool SetRequestGrammar(const std::string &gbnf, bool starts_in_thinking, std::string &err);
+    void ClearRequestGrammar();
     void SetRequestThinkingMode(ThinkingMode mode);
     void ClearRequestThinkingMode();
     // True if the active tokenizer actually honors think/no_think in its prompt
     // (so callers can warn when a mode is requested but would be ignored).
     bool TokenizerSupportsThinkingToggle() const;
+    // True if the active chat template currently opens an unclosed `<think>` block at generation start.
+    bool PromptOpensThinkingBlock() const;
     // OpenAI tools for the next prompt (JSON array text; "" clears) and whether the tokenizer renders them.
     void SetTools(const std::string &tools_json);
     bool TokenizerSupportsTools() const;

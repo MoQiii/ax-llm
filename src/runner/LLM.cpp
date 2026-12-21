@@ -16,11 +16,14 @@ LLMPostprocess *LLM::getPostprocess() { return &impl_->postprocess; }
 LLaMaEmbedSelector *LLM::getEmbedSelector() { return &impl_->embed_selector; }
 void LLM::SetRequestSamplingOverride(const SamplingRequest &req) { impl_->postprocess.set_request_sampling_override(req); }
 void LLM::ClearRequestSamplingOverride() { impl_->postprocess.clear_request_sampling_override(); }
+bool LLM::SetRequestGrammar(const std::string &gbnf, bool starts_in_thinking, std::string &err) { return impl_->set_request_grammar(gbnf, starts_in_thinking, err); }
+void LLM::ClearRequestGrammar() { impl_->clear_request_grammar(); }
 void LLM::SetRequestThinkingMode(ThinkingMode mode) { if (impl_->tokenizer) impl_->tokenizer->set_generation_thinking_mode(mode); }
 void LLM::ClearRequestThinkingMode() { if (impl_->tokenizer) impl_->tokenizer->set_generation_thinking_mode(impl_->_attr.generation_thinking_mode); }
 void LLM::SetTools(const std::string &tools_json) { if (impl_->tokenizer) impl_->tokenizer->set_tools(tools_json); }
 bool LLM::TokenizerSupportsTools() const { return impl_->tokenizer ? impl_->tokenizer->supports_tools() : false; }
 bool LLM::TokenizerSupportsThinkingToggle() const { return impl_->tokenizer ? impl_->tokenizer->supports_thinking_toggle() : false; }
+bool LLM::PromptOpensThinkingBlock() const { return impl_->prompt_opens_unclosed_think_block(); }
 std::vector<std::string> LLM::SupportedInputModalities() const
 {
     std::vector<std::string> out{"text"};

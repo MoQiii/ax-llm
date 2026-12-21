@@ -25,6 +25,7 @@ struct KvCacheSlot {
     bool used = false;
     std::vector<Content> last_history_snapshot;
     std::vector<int> last_tokens_ids;
+    std::vector<int> uncommitted_generated_tail_ids;
     std::vector<uint64_t> last_token_media_hashes;
     std::vector<uint64_t> last_history_media_turn_hashes;
     int precompute_len = 0;

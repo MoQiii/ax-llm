@@ -446,4 +446,11 @@ target_include_directories(mm_prefix_cache_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(mm_prefix_cache_test tokenizer)
 install(TARGETS mm_prefix_cache_test DESTINATION bin)
 
+# Engine-wide GBNF & OpenAI JSON Schema constrained decoding unit test; no NPU or model files.
+add_executable(grammar_sampler_test
+    tools/grammar_sampler_test.cpp)
+target_include_directories(grammar_sampler_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(grammar_sampler_test tokenizer)
+install(TARGETS grammar_sampler_test DESTINATION bin)
+
 install(DIRECTORY ${CMAKE_SOURCE_DIR}/scripts/ DESTINATION bin/scripts)
