@@ -476,6 +476,7 @@ bool LLM::Impl::Init(LLMAttrType attr)
     ALOGI("LLM init start");
     this->_attr = attr;
     deinited_ = false;
+    device_kv_all_zero_ = false;
     mem_guard_.capture_sentry_baseline();
     dynamic_layer_load_enabled_ = _attr.dynamic_load_enable;
     dynamic_layer_pool_size_ = _attr.dynamic_load_pool_size;
@@ -807,15 +808,41 @@ bool LLM::Impl::Init(LLMAttrType attr)
     if (std::getenv("AXLLM_LEGACY_FULL_SYNC") == nullptr)
     {
         auto &reg = CmmFlushRegistry::instance();
+        struct KvRegBlock
+        {
+            void *vir;
+            unsigned long long phy;
+            size_t size;
+        };
+        std::vector<KvRegBlock> kv_blocks;
         for (int i = 0; i < attr.axmodel_num; i++)
         {
             auto &lyr = llama_layers[i].layer;
             lyr.set_sync_skip_input("K_cache");
             lyr.set_sync_skip_input("V_cache");
+            kv_blocks.clear();
             for (const auto &grp : lyr.get_group_input_tensors())
+            {
                 for (const auto &t : grp)
-                    if (t.sName == "K_cache" || t.sName == "V_cache")
-                        reg.register_block(t.pVirAddr, t.phyAddr, (size_t)t.nSize);
+                {
+                    if ((t.sName != "K_cache" && t.sName != "V_cache") || !t.pVirAddr || !t.phyAddr || !t.nSize)
+                        continue;
+                    const size_t sz = (size_t)t.nSize;
+                    bool found = false;
+                    for (auto &b : kv_blocks)
+                    {
+                        if (b.vir == t.pVirAddr)
+                        {
+                            if (sz > b.size) b.size = sz;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) kv_blocks.push_back({t.pVirAddr, t.phyAddr, sz});
+                }
+            }
+            for (const auto &b : kv_blocks)
+                reg.register_block(b.vir, b.phy, b.size);
         }
     }
 #endif
@@ -950,6 +977,7 @@ void LLM::Impl::Deinit()
 #endif
     if (deinited_) return;
     deinited_ = true;
+    device_kv_all_zero_ = false;
 #ifdef USE_AXCL
     decode_io_share_end(); // never let deinit() see a buffer shared across layers
 #endif

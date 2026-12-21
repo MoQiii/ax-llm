@@ -53,6 +53,7 @@ int LLM::Impl::GenerateKVCachePrefill(std::vector<int> &_token_ids,
     std::vector<unsigned short> linear_mask_tmp;
     bfloat16 bf16_one = 1.0f;
 
+    mark_device_kv_dirty();
     for (int p = 0; p < prefill_split_num; p++)
     {
         int input_num_token = (p == prefill_split_num - 1) ? input_embed_num - p * _attr.prefill_token_num : _attr.prefill_token_num;
@@ -353,6 +354,7 @@ std::string LLM::Impl::Run(std::vector<unsigned short> &test_embed, int output_m
         }
     }
 
+    mark_device_kv_dirty();
     for (int p = 0; p < prefill_split_num; p++)
     {
         if (b_stop.load(std::memory_order_relaxed)) break;

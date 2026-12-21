@@ -98,6 +98,7 @@ bool LLM::Impl::EmbedTokens(const std::vector<int> &token_ids, std::vector<float
     std::vector<unsigned short> linear_mask_tmp;
     bfloat16 bf16_one = 1.0f;
 
+    mark_device_kv_dirty();
     for (int p = 0; p < prefill_split_num; p++)
     {
         if (b_stop.load(std::memory_order_relaxed)) break;

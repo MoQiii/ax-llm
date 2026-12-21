@@ -291,6 +291,7 @@ struct LLM::Impl : public IKvSlotHost {
     int  slot_decode_grpids_back() const override { return decode_grpids_.empty() ? 0 : decode_grpids_.back(); }
     int  slot_precompute_len() const override { return precompute_len; }
     void slot_reset_kv_cache() override { ResetKVCache(); }
+    void slot_invalidate_device_kv_zero() override { mark_device_kv_dirty(); }
     void slot_capture_decode_state(KvCacheSlot &s) override {
         s.last_history_snapshot = last_history_snapshot;
         s.last_tokens_ids = last_tokens_ids;
@@ -301,6 +302,7 @@ struct LLM::Impl : public IKvSlotHost {
         s.full_cache_has_sparse_slots = full_cache_has_sparse_slots_;
     }
     void slot_restore_decode_state(const KvCacheSlot &s) override {
+        mark_device_kv_dirty();
         last_history_snapshot = s.last_history_snapshot;
         last_tokens_ids = s.last_tokens_ids;
         precompute_len = s.precompute_len;
@@ -310,6 +312,10 @@ struct LLM::Impl : public IKvSlotHost {
         full_cache_has_sparse_slots_ = s.full_cache_has_sparse_slots;
     }
     bool deinited_ = false; // guards Deinit() against double-invocation (explicit call + destructor path)
+    // True iff every active device K_cache/V_cache buffer across all layers is known
+    // to be zeroed (and cache-cleaned on AX650), with no writes or slot switches since.
+    bool device_kv_all_zero_ = false;
+    void mark_device_kv_dirty() { device_kv_all_zero_ = false; }
     // Optional per-layer attention type (for models like Qwen3.5 that mix linear/full attention).
     std::vector<bool> layer_is_linear_attn;
     std::vector<int> layer_kv_cache_sizes;
@@ -882,30 +888,55 @@ struct LLM::Impl : public IKvSlotHost {
 
     void clear_all_group_kv_cache_tensors()
     {
-        for (int i = 0; i < _attr.axmodel_num; ++i)
+        if (device_kv_all_zero_) return;
+
+        struct KvClearRegion
+        {
+            void *addr;
+            size_t size;
+        };
+        std::vector<KvClearRegion> regions;
+        regions.reserve(16);
+
+        auto record_region = [&](const ax_runner_tensor_t *t) {
+            if (!t || !t->nSize) return;
+            void *addr = LLM_WADDR(*t);
+            if (!addr) return;
+            const size_t sz = (size_t)t->nSize;
+            for (auto &r : regions)
+            {
+                if (r.addr == addr)
+                {
+                    if (sz > r.size) r.size = sz;
+                    return;
+                }
+            }
+            regions.push_back({addr, sz});
+        };
+
+        const int n_layers = std::min(_attr.axmodel_num, (int)llama_layers.size());
+        for (int i = 0; i < n_layers; ++i)
         {
             auto &lyr = llama_layers[i];
             const int devid = LLM_DEVID(lyr);
             const int ng = lyr.layer.get_num_input_groups();
+            regions.clear();
             for (int gid = 0; gid < ng; ++gid)
             {
                 // Some models/backends may not map KV cache buffers into CPU virtual address
                 // space for every group (or may use group-suffixed tensor names). Clearing KV
                 // is best-effort: skip tensors that are missing or not writable from host.
-                const auto *k = try_get_group_input_tensor(lyr.layer, gid, "K_cache");
-                const auto *v = try_get_group_input_tensor(lyr.layer, gid, "V_cache");
-                if (k)
-                {
-                    void *kaddr = LLM_WADDR(*k);
-                    if (kaddr && k->nSize) llm_memset(kaddr, 0, k->nSize, devid);
-                }
-                if (v)
-                {
-                    void *vaddr = LLM_WADDR(*v);
-                    if (vaddr && v->nSize) llm_memset(vaddr, 0, v->nSize, devid);
-                }
+                // Multi-group runners share one max-sized K_cache/V_cache buffer across shape
+                // groups at the same base address; deduplicate by address and clear max size once.
+                record_region(try_get_group_input_tensor(lyr.layer, gid, "K_cache"));
+                record_region(try_get_group_input_tensor(lyr.layer, gid, "V_cache"));
+            }
+            for (const auto &r : regions)
+            {
+                llm_memset(r.addr, 0, r.size, devid);
             }
         }
+        device_kv_all_zero_ = (n_layers > 0);
     }
 
     void drop_linear_state_snapshots_after(int token_len)
@@ -956,6 +987,7 @@ struct LLM::Impl : public IKvSlotHost {
         if (!it)
             return false;
 
+        mark_device_kv_dirty();
         for (int i = 0; i < _attr.axmodel_num; ++i)
         {
             if (!is_linear_layer(i)) continue;
@@ -2230,6 +2262,7 @@ struct LLM::Impl : public IKvSlotHost {
             return -1;
         }
         if (_precompute_len == 0) { clear_all_group_kv_cache_tensors(); reset_full_cache_slot_state(); ALOGI("first run"); return 0; }
+        mark_device_kv_dirty();
         if (full_cache_valid_slots_.empty()) mark_full_cache_slots(0, _precompute_len);
         // KV always lives on the device (single context, or the active prefix-cache
         // slot's own device buffer). Just sync the cached prefix across shape groups.
@@ -2253,18 +2286,7 @@ struct LLM::Impl : public IKvSlotHost {
         {
             _attr.prefill_max_token_num = _attr.prefill_max_kv_cache_num_grp.back();
         }
-        for (int i = 0; i < _attr.axmodel_num; i++)
-        {
-            auto &lyr  = llama_layers[i]; int devid = LLM_DEVID(lyr);
-            const int ng = lyr.layer.get_num_input_groups();
-            for (int gid = 0; gid < ng; ++gid)
-            {
-                auto &k = lyr.layer.get_input(gid, "K_cache");
-                auto &v = lyr.layer.get_input(gid, "V_cache");
-                llm_memset(LLM_WADDR(k), 0, k.nSize, devid);
-                llm_memset(LLM_WADDR(v), 0, v.nSize, devid);
-            }
-        }
+        clear_all_group_kv_cache_tensors();
     }
 
     // Remaining device CMM in MB for a layer's device (AX650: single chip).

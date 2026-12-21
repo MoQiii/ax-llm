@@ -35,6 +35,7 @@ struct IKvSlotHost {
     virtual int  slot_decode_grpids_back() const = 0; // decode_grpids_.empty()?0:back()
     virtual int  slot_precompute_len() const = 0;
     virtual void slot_reset_kv_cache() = 0;
+    virtual void slot_invalidate_device_kv_zero() = 0;
     virtual void slot_capture_decode_state(KvCacheSlot &s) = 0;       // Impl's 7 decode-state members -> slot
     virtual void slot_restore_decode_state(const KvCacheSlot &s) = 0; // slot -> Impl's 7 decode-state members
 };
@@ -283,6 +284,7 @@ private:
     {
         if (!multi_slot_enabled_) return false;
         if (idx < 0 || idx >= (int)kv_slots_.size()) return false;
+        host_.slot_invalidate_device_kv_zero();
         if (kv_slot_location_ == KvSlotLocation::Device)
         {
             for (int i = 0; i < attr_.axmodel_num; ++i)
