@@ -632,6 +632,27 @@ struct LLM::Impl : public IKvSlotHost {
         request_start_active_ = false;
     }
 
+    struct AutoRequestTimingGuard
+    {
+        Impl &self;
+        bool owned = false;
+        explicit AutoRequestTimingGuard(Impl &s) : self(s)
+        {
+            if (!self.request_start_active_)
+            {
+                self.MarkRequestStart();
+                owned = true;
+            }
+        }
+        ~AutoRequestTimingGuard()
+        {
+            if (owned)
+            {
+                self.ClearRequestStart();
+            }
+        }
+    };
+
     float CurrentRequestElapsedMs() const
     {
         if (!request_start_active_)

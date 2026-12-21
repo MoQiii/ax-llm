@@ -1313,51 +1313,81 @@ static std::string percent_decode_copy(const std::string &s)
 
 static std::vector<uint8_t> base64_decode_bytes(const std::string &encoded)
 {
+    static const int8_t kDecLut[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+        52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+        15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+        41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+    };
+
     std::vector<uint8_t> out;
-    out.reserve(encoded.size() * 3 / 4);
+    out.resize((encoded.size() * 3) / 4 + 3);
+    uint8_t *dst = out.data();
+    size_t out_len = 0;
     int val = 0, valb = -8;
     bool saw_space = false;
     bool saw_urlsafe = false;
 
-    for (unsigned char raw : encoded)
+    const unsigned char *ptr = reinterpret_cast<const unsigned char *>(encoded.data());
+    const size_t n = encoded.size();
+    for (size_t i = 0; i < n; ++i)
     {
-        unsigned char c = raw;
-        if (c == ' ')
+        unsigned char c = ptr[i];
+        int8_t d = kDecLut[c];
+        if (d < 0)
         {
-            c = '+';
-            saw_space = true;
+            if (c == ' ')
+            {
+                d = 62; // '+'
+                saw_space = true;
+            }
+            else if (c == '\r' || c == '\n' || c == '\t' || c == '\f' || c == '\v')
+            {
+                saw_space = true;
+                continue;
+            }
+            else if (c == '-')
+            {
+                d = 62; // '+'
+                saw_urlsafe = true;
+            }
+            else if (c == '_')
+            {
+                d = 63; // '/'
+                saw_urlsafe = true;
+            }
+            else if (c == '=')
+            {
+                break;
+            }
+            else
+            {
+                ALOGE("invalid base64 character 0x%02x", (unsigned int)c);
+                out.clear();
+                return out;
+            }
         }
-        else if (std::isspace(c))
-        {
-            saw_space = true;
-            continue;
-        }
-        if (c == '-')
-        {
-            c = '+';
-            saw_urlsafe = true;
-        }
-        else if (c == '_')
-        {
-            c = '/';
-            saw_urlsafe = true;
-        }
-        if (c == '=') break;
-        auto pos = g_base64_chars.find(c);
-        if (pos == std::string::npos)
-        {
-            ALOGE("invalid base64 character 0x%02x", (unsigned int)c);
-            out.clear();
-            return out;
-        }
-        val = (val << 6) + (int)pos;
+        val = (val << 6) + (int)d;
         valb += 6;
         if (valb >= 0)
         {
-            out.push_back((uint8_t)((val >> valb) & 0xFF));
+            dst[out_len++] = (uint8_t)((val >> valb) & 0xFF);
             valb -= 8;
         }
     }
+    out.resize(out_len);
     if (saw_urlsafe) ALOGI("decoded url-safe base64 media payload");
     if (saw_space) ALOGI("decoded base64 media payload containing whitespace");
     return out;

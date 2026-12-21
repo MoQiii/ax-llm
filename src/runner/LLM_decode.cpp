@@ -1216,6 +1216,7 @@ std::string LLM::Impl::Run(std::vector<unsigned short> &test_embed, int output_m
 
 std::string LLM::Impl::RunPrompt(const std::string &prompt, int output_max_token)
 {
+    AutoRequestTimingGuard auto_req_timer(*this);
     clear_last_error();
     has_vision_state = false;
     const std::vector<int> ids = tokenizer->encode(prompt);
@@ -1258,6 +1259,7 @@ std::vector<Content> LLM::Impl::Run(std::vector<Content> history,
                                     int output_max_token,
                                     std::vector<::MediaInputs> *normalized_media_inputs)
 {
+    AutoRequestTimingGuard auto_req_timer(*this);
     clear_last_error();
     has_vision_state = false;
     std::vector<::MediaInputs> effective_media_inputs = media_inputs;

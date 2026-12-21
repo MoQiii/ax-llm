@@ -140,9 +140,9 @@ static std::string make_temp_png_path()
     dir /= "axllm_media";
     std::filesystem::create_directories(dir, ec);
 
-    static uint64_t seq = 0;
+    static std::atomic<uint64_t> seq{0};
     const auto now = (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count();
-    return (dir / ("decoded_" + std::to_string(now) + "_" + std::to_string(seq++) + ".png")).string();
+    return (dir / ("decoded_" + std::to_string(now) + "_" + std::to_string(seq.fetch_add(1, std::memory_order_relaxed)) + ".png")).string();
 }
 
 static axcv::Mat imread_with_webp_fallback(const std::string& file, int flags, std::string* err_detail = nullptr)
@@ -1191,43 +1191,50 @@ static bool encode_block_normalized_float(ax_runner_t& enc, int devid, int out_i
         return false;
     }
 
-    // Convert uint8 -> normalized float32
+    // Convert uint8 -> normalized float32 directly into the encoder staging/CMM buffer
+    // when available, avoiding an extra multi-MB host allocation + memcpy.
     const float scale = 1.0f / (255.0f * img_std);
     const float shift = -img_mean / img_std;
-    std::vector<float> fp32(expected_float_elems);
-    for (size_t i = 0; i < expected_float_elems; ++i) {
-        fp32[i] = (float)bytes[i] * scale + shift;
+    const int nt_in = axcv::vision_effective_threads(expected_float_elems, 65536);
+
+    std::vector<unsigned char> host_fallback;
+    float* dst_fp32 = nullptr;
+    if (in0.pVirAddr) {
+        dst_fp32 = static_cast<float*>(in0.pVirAddr);
+        if (expected_float_bytes < (size_t)in0.nSize) {
+            std::memset(static_cast<unsigned char*>(in0.pVirAddr) + expected_float_bytes,
+                        0,
+                        (size_t)in0.nSize - expected_float_bytes);
+        }
+    } else {
+        host_fallback.assign((size_t)in0.nSize, 0);
+        dst_fp32 = reinterpret_cast<float*>(host_fallback.data());
     }
+
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(static) num_threads(nt_in) if(nt_in > 1)
+#endif
+    for (int64_t i = 0; i < (int64_t)expected_float_elems; ++i) {
+        dst_fp32[(size_t)i] = (float)bytes[(size_t)i] * scale + shift;
+    }
+
     if (std::getenv("AXLLM_DEBUG_QWEN3OMNI_PATCH_HEAD")) {
         std::string preview;
-        const size_t limit = std::min<size_t>(16, fp32.size());
+        const size_t limit = std::min<size_t>(16, expected_float_elems);
         for (size_t i = 0; i < limit; ++i) {
             if (i) preview += ",";
             char buf[64];
-            std::snprintf(buf, sizeof(buf), "%.6f", fp32[i]);
+            std::snprintf(buf, sizeof(buf), "%.6f", dst_fp32[i]);
             preview += buf;
         }
         ALOGI("normalized patch head[%zu]: %s", limit, preview.c_str());
     }
 
-    // Copy float32 data to encoder input; zero-pad tail if needed.
-    if (expected_float_bytes == (size_t)in0.nSize) {
-        if (in0.pVirAddr) {
-            std::memcpy(in0.pVirAddr, fp32.data(), expected_float_bytes);
-        } else {
-            v_h2d(V_WADDR(in0), fp32.data(), expected_float_bytes, devid);
-        }
-    } else {
-        std::vector<unsigned char> tmp((size_t)in0.nSize, 0);
-        std::memcpy(tmp.data(), fp32.data(), expected_float_bytes);
-        if (in0.pVirAddr) {
-            std::memcpy(in0.pVirAddr, tmp.data(), tmp.size());
-        } else {
-            v_h2d(V_WADDR(in0), tmp.data(), tmp.size(), devid);
-        }
+    if (!in0.pVirAddr) {
+        v_h2d(V_WADDR(in0), host_fallback.data(), host_fallback.size(), devid);
+        host_fallback.clear();
+        host_fallback.shrink_to_fit();
     }
-    fp32.clear();
-    fp32.shrink_to_fit();
 
     enc.inference();
 
@@ -1245,10 +1252,21 @@ static bool encode_block_normalized_float(ax_runner_t& enc, int devid, int out_i
         if (out0.pVirAddr) std::memcpy(out_bf16.data(), out0.pVirAddr, (size_t)elem_count * sizeof(unsigned short));
         else v_d2h(out_bf16.data(), V_RADDR(out0), (size_t)elem_count * sizeof(unsigned short), devid);
     } else {
-        std::vector<float> tmp(elem_count);
-        if (out0.pVirAddr) std::memcpy(tmp.data(), out0.pVirAddr, (size_t)elem_count * sizeof(float));
-        else v_d2h(tmp.data(), V_RADDR(out0), (size_t)elem_count * sizeof(float), devid);
-        for (int i = 0; i < elem_count; ++i) out_bf16[i] = fp32_to_bfloat16_rne(tmp[i]);
+        const int nt_out = axcv::vision_effective_threads((size_t)elem_count, 65536);
+        if (out0.pVirAddr) {
+            const float* src_fp32 = static_cast<const float*>(out0.pVirAddr);
+#if defined(_OPENMP)
+            #pragma omp parallel for schedule(static) num_threads(nt_out) if(nt_out > 1)
+#endif
+            for (int i = 0; i < elem_count; ++i) out_bf16[i] = fp32_to_bfloat16_rne(src_fp32[i]);
+        } else {
+            std::vector<float> tmp(elem_count);
+            v_d2h(tmp.data(), V_RADDR(out0), (size_t)elem_count * sizeof(float), devid);
+#if defined(_OPENMP)
+            #pragma omp parallel for schedule(static) num_threads(nt_out) if(nt_out > 1)
+#endif
+            for (int i = 0; i < elem_count; ++i) out_bf16[i] = fp32_to_bfloat16_rne(tmp[i]);
+        }
     }
     return true;
 }
@@ -1310,13 +1328,21 @@ static bool encode_block_u8(ax_runner_t& enc, int devid, int out_is_bf16,
             v_d2h(out_bf16.data(), V_RADDR(out0), (size_t)elem_count * sizeof(unsigned short), devid);
         }
     } else {
-        std::vector<float> tmp(elem_count);
+        const int nt_out = axcv::vision_effective_threads((size_t)elem_count, 65536);
         if (out0.pVirAddr) {
-            std::memcpy(tmp.data(), out0.pVirAddr, (size_t)elem_count * sizeof(float));
+            const float* src_fp32 = static_cast<const float*>(out0.pVirAddr);
+#if defined(_OPENMP)
+            #pragma omp parallel for schedule(static) num_threads(nt_out) if(nt_out > 1)
+#endif
+            for (int i = 0; i < elem_count; ++i) out_bf16[i] = fp32_to_bfloat16_rne(src_fp32[i]);
         } else {
+            std::vector<float> tmp(elem_count);
             v_d2h(tmp.data(), V_RADDR(out0), (size_t)elem_count * sizeof(float), devid);
+#if defined(_OPENMP)
+            #pragma omp parallel for schedule(static) num_threads(nt_out) if(nt_out > 1)
+#endif
+            for (int i = 0; i < elem_count; ++i) out_bf16[i] = fp32_to_bfloat16_rne(tmp[i]);
         }
-        for (int i = 0; i < elem_count; ++i) out_bf16[i] = fp32_to_bfloat16_rne(tmp[i]);
     }
 
     if (deepstack_out && deepstack_layers > 0) {
@@ -1377,39 +1403,57 @@ static bool encode_classic_image(ax_runner_t& enc, int devid, int out_is_bf16, i
 
     if (input_is_nchw) {
         // float32 NCHW with imagenet mean/std
+        const size_t need_elems = (size_t)3 * (size_t)tgt_h * (size_t)tgt_w;
+        const size_t need_bytes = need_elems * sizeof(float);
+        if ((size_t)in0.nSize < need_bytes) { err = "encoder input tensor too small"; return false; }
+
         const float mean[3] = {0.485f, 0.456f, 0.406f};
         const float stdv[3] = {0.229f, 0.224f, 0.225f};
 
-        std::vector<float> tmp((size_t)3 * tgt_h * tgt_w);
+        std::vector<float> tmp;
+        float* dst_fp32 = nullptr;
+        if (in0.pVirAddr) {
+            dst_fp32 = static_cast<float*>(in0.pVirAddr);
+        } else {
+            tmp.resize(need_elems);
+            dst_fp32 = tmp.data();
+        }
+
+        const int nt = axcv::vision_effective_threads(need_elems, 65536);
+        const size_t plane = (size_t)tgt_h * (size_t)tgt_w;
+#if defined(_OPENMP)
+        #pragma omp parallel for schedule(static) num_threads(nt) if(nt > 1)
+#endif
         for (int h = 0; h < tgt_h; h++) {
             const uint8_t* row = axcv::row_ptr(dst, h);
+            const size_t row_off = (size_t)h * (size_t)tgt_w;
             for (int w = 0; w < tgt_w; w++) {
                 for (int c = 0; c < 3; c++) {
-                    int in_index = w * 3 + c;
-                    int out_index = c * tgt_h * tgt_w + h * tgt_w + w;
-                    tmp[out_index] = (float(row[in_index]) / 255.0f - mean[c]) / stdv[c];
+                    const int in_index = w * 3 + c;
+                    const size_t out_index = (size_t)c * plane + row_off + (size_t)w;
+                    dst_fp32[out_index] = (float(row[in_index]) / 255.0f - mean[c]) / stdv[c];
                 }
             }
         }
-        if (in0.pVirAddr) {
-            std::memcpy(in0.pVirAddr, tmp.data(), tmp.size() * sizeof(float));
-        } else {
-            v_h2d(V_WADDR(in0), tmp.data(), tmp.size() * sizeof(float), devid);
+        if (!in0.pVirAddr) {
+            v_h2d(V_WADDR(in0), tmp.data(), need_bytes, devid);
         }
     } else {
         // u8 NHWC
-        const size_t need = (size_t)tgt_h * tgt_w * 3;
+        const size_t need = (size_t)tgt_h * (size_t)tgt_w * 3;
         if ((size_t)in0.nSize < need) { err = "encoder input tensor too small"; return false; }
-        // Pack tightly row-major.
-        std::vector<uint8_t> packed;
-        packed.resize(need);
-        for (int r = 0; r < tgt_h; ++r) {
-            const uint8_t* sp = axcv::row_ptr(dst, r);
-            std::memcpy(packed.data() + (size_t)r * (size_t)tgt_w * 3, sp, (size_t)tgt_w * 3);
-        }
         if (in0.pVirAddr) {
-            std::memcpy(in0.pVirAddr, packed.data(), packed.size());
+            uint8_t* dst_u8 = static_cast<uint8_t*>(in0.pVirAddr);
+            for (int r = 0; r < tgt_h; ++r) {
+                const uint8_t* sp = axcv::row_ptr(dst, r);
+                std::memcpy(dst_u8 + (size_t)r * (size_t)tgt_w * 3, sp, (size_t)tgt_w * 3);
+            }
         } else {
+            std::vector<uint8_t> packed(need);
+            for (int r = 0; r < tgt_h; ++r) {
+                const uint8_t* sp = axcv::row_ptr(dst, r);
+                std::memcpy(packed.data() + (size_t)r * (size_t)tgt_w * 3, sp, (size_t)tgt_w * 3);
+            }
             v_h2d(V_WADDR(in0), packed.data(), packed.size(), devid);
         }
     }
@@ -1430,13 +1474,29 @@ static bool encode_classic_image(ax_runner_t& enc, int devid, int out_is_bf16, i
     out_bf16.resize(elem_count);
 
     if (out_is_bf16) {
-        v_d2h(out_bf16.data(), V_RADDR(out0), (size_t)elem_count * sizeof(unsigned short), devid);
+        if (out0.pVirAddr) {
+            std::memcpy(out_bf16.data(), out0.pVirAddr, (size_t)elem_count * sizeof(unsigned short));
+        } else {
+            v_d2h(out_bf16.data(), V_RADDR(out0), (size_t)elem_count * sizeof(unsigned short), devid);
+        }
         return true;
     }
 
-    std::vector<float> tmp(elem_count);
-    v_d2h(tmp.data(), V_RADDR(out0), (size_t)elem_count * sizeof(float), devid);
-    for (int i = 0; i < elem_count; ++i) out_bf16[i] = fp32_to_bfloat16_rne(tmp[i]);
+    const int nt_out = axcv::vision_effective_threads((size_t)elem_count, 65536);
+    if (out0.pVirAddr) {
+        const float* src_fp32 = static_cast<const float*>(out0.pVirAddr);
+#if defined(_OPENMP)
+        #pragma omp parallel for schedule(static) num_threads(nt_out) if(nt_out > 1)
+#endif
+        for (int i = 0; i < elem_count; ++i) out_bf16[i] = fp32_to_bfloat16_rne(src_fp32[i]);
+    } else {
+        std::vector<float> tmp(elem_count);
+        v_d2h(tmp.data(), V_RADDR(out0), (size_t)elem_count * sizeof(float), devid);
+#if defined(_OPENMP)
+        #pragma omp parallel for schedule(static) num_threads(nt_out) if(nt_out > 1)
+#endif
+        for (int i = 0; i < elem_count; ++i) out_bf16[i] = fp32_to_bfloat16_rne(tmp[i]);
+    }
     return true;
 }
 
@@ -1666,17 +1726,31 @@ bool VisionModule::EncodeForContent(const Content& content,
     std::vector<std::string> frame_files;
     if (!collect_video_frame_paths(media.uris, frame_files, &temp_dirs, err)) return false;
 
-    std::vector<axcv::Mat> frames;
-    frames.reserve(frame_files.size());
-    for (const auto& file : frame_files) {
+    std::vector<axcv::Mat> frames(frame_files.size());
+    if (frame_files.size() == 1) {
         std::string decode_detail;
-        axcv::Mat img = imread_with_webp_fallback(file, axcv::IMREAD_COLOR, &decode_detail);
-        if (axcv::empty(img)) {
-            err = "failed to read video frame: " + file + " (" + file_probe_summary(file) + ")";
+        frames[0] = imread_with_webp_fallback(frame_files[0], axcv::IMREAD_COLOR, &decode_detail);
+        if (axcv::empty(frames[0])) {
+            err = "failed to read video frame: " + frame_files[0] + " (" + file_probe_summary(frame_files[0]) + ")";
             if (!decode_detail.empty()) err += " " + decode_detail;
             return false;
         }
-        frames.push_back(img);
+    } else if (!frame_files.empty()) {
+        std::vector<std::string> decode_details(frame_files.size());
+        const int nt_decode = std::min<int>((int)frame_files.size(), axcv::vision_omp_threads());
+#if defined(_OPENMP)
+        #pragma omp parallel for schedule(dynamic, 1) num_threads(nt_decode) if(nt_decode > 1)
+#endif
+        for (int i = 0; i < (int)frame_files.size(); ++i) {
+            frames[(size_t)i] = imread_with_webp_fallback(frame_files[(size_t)i], axcv::IMREAD_COLOR, &decode_details[(size_t)i]);
+        }
+        for (size_t i = 0; i < frame_files.size(); ++i) {
+            if (axcv::empty(frames[i])) {
+                err = "failed to read video frame: " + frame_files[i] + " (" + file_probe_summary(frame_files[i]) + ")";
+                if (!decode_details[i].empty()) err += " " + decode_details[i];
+                return false;
+            }
+        }
     }
     if (frames.empty()) { err = "no video frames loaded"; return false; }
 
