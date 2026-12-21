@@ -79,6 +79,24 @@ int main() {
         auto d = decide_slot_by_history(slots, {Content{USER, TEXT, std::string("z")}});
         CHECK(d.fresh && d.chosen == 1, "hist: full + no overlap -> LRU victim");
     }
+    {   // VLM text-before-media single-turn requests sharing >= 64B leading rules -> reuse matching slot
+        const std::string rule_a(96, 'A');
+        const std::string rule_b(96, 'B');
+        Content u_rule_a1{USER, IMAGE, rule_a + " frame=1"}; u_rule_a1.media_before_text = false;
+        Content u_rule_b1{USER, IMAGE, rule_b + " frame=1"}; u_rule_b1.media_before_text = false;
+        Content u_rule_b2{USER, IMAGE, rule_b + " frame=2"}; u_rule_b2.media_before_text = false;
+        std::vector<KvCacheSlot> slots{hist_slot({u_rule_a1}, 9), hist_slot({u_rule_b1}, 5), KvCacheSlot{}};
+        auto d = decide_slot_by_history(slots, {u_rule_b2});
+        CHECK(!d.fresh && d.chosen == 1, "hist: VLM text-before-media leading prefix -> reuse slot1");
+    }
+    {   // VLM media_before_text=true must NOT treat trailing text overlap as leading prefix
+        const std::string rule_a(96, 'A');
+        Content u_img_first1{USER, IMAGE, rule_a + " q1"}; u_img_first1.media_before_text = true;
+        Content u_img_first2{USER, IMAGE, rule_a + " q2"}; u_img_first2.media_before_text = true;
+        std::vector<KvCacheSlot> slots{hist_slot({u_img_first1}, 5), KvCacheSlot{}};
+        auto d = decide_slot_by_history(slots, {u_img_first2});
+        CHECK(d.fresh && d.chosen == 1, "hist: VLM media-before-text different suffix -> free slot fresh");
+    }
 
     if (failures == 0) { std::printf("\nkv_slot_select_test: ALL PASS\n"); return 0; }
     std::printf("\nkv_slot_select_test: %d FAILURE(S)\n", failures);

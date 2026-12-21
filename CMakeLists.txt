@@ -439,4 +439,11 @@ add_executable(media_history_test
 target_include_directories(media_history_test PRIVATE src/runner)
 install(TARGETS media_history_test DESTINATION bin)
 
+# Engine-wide multimodal prefix-KV safety & reuse unit test; no NPU or model files.
+add_executable(mm_prefix_cache_test
+    tools/mm_prefix_cache_test.cpp)
+target_include_directories(mm_prefix_cache_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(mm_prefix_cache_test tokenizer)
+install(TARGETS mm_prefix_cache_test DESTINATION bin)
+
 install(DIRECTORY ${CMAKE_SOURCE_DIR}/scripts/ DESTINATION bin/scripts)

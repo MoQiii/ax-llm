@@ -40,6 +40,7 @@
 #include "MemGuard.hpp"
 #include "KvSlotManager.hpp"
 #include "MediaHistory.hpp"
+#include "MultimodalPrefixCache.hpp"
 
 #include "LLMLayer.hpp"
 
@@ -233,6 +234,8 @@ struct LLM::Impl : public IKvSlotHost {
 
     std::vector<Content> last_history_snapshot;
     std::vector<int> last_tokens_ids;
+    std::vector<uint64_t> last_token_media_hashes_;
+    std::vector<uint64_t> last_history_media_turn_hashes_;
     std::vector<int> run_input_token_ids;
     std::vector<int> last_run_generated_token_ids;
     int last_run_prompt_token_num_ = 0;
@@ -295,6 +298,8 @@ struct LLM::Impl : public IKvSlotHost {
     void slot_capture_decode_state(KvCacheSlot &s) override {
         s.last_history_snapshot = last_history_snapshot;
         s.last_tokens_ids = last_tokens_ids;
+        s.last_token_media_hashes = last_token_media_hashes_;
+        s.last_history_media_turn_hashes = last_history_media_turn_hashes_;
         s.precompute_len = precompute_len;
         s.linear_state_snapshots = linear_state_snapshots_;
         s.cached_mrope_next_pos = cached_mrope_next_pos;
@@ -305,6 +310,8 @@ struct LLM::Impl : public IKvSlotHost {
         mark_device_kv_dirty();
         last_history_snapshot = s.last_history_snapshot;
         last_tokens_ids = s.last_tokens_ids;
+        last_token_media_hashes_ = s.last_token_media_hashes;
+        last_history_media_turn_hashes_ = s.last_history_media_turn_hashes;
         precompute_len = s.precompute_len;
         linear_state_snapshots_ = s.linear_state_snapshots;
         cached_mrope_next_pos = s.cached_mrope_next_pos;
@@ -778,6 +785,15 @@ struct LLM::Impl : public IKvSlotHost {
         full_cache_has_sparse_slots_ = false;
     }
 
+    void truncate_full_cache_slot_state(int keep)
+    {
+        const size_t cap = (keep > 0) ? (size_t)keep : 0;
+        if (full_cache_valid_slots_.size() > cap)
+            full_cache_valid_slots_.resize(cap);
+        if (cap == 0)
+            full_cache_has_sparse_slots_ = false;
+    }
+
     void ensure_full_cache_slot_state(int min_slots)
     {
         const int model_slots = std::max(_attr.max_token_len + 1, _attr.kv_cache_num + 1);
@@ -958,6 +974,72 @@ struct LLM::Impl : public IKvSlotHost {
             }
         }
         device_kv_all_zero_ = (n_layers > 0);
+    }
+
+    // Zeroes full-attention KV rows in `[keep_tokens, dirty_end_tokens)` when rolling back or
+    // truncating a non-empty cached prefix (`keep_tokens > 0`). Pulsar2 NPU attention quantizes
+    // the static K/V cache tensor across its full group capacity before applying the causal mask,
+    // so leaving stale non-zero KV vectors from a previous turn in `[keep_tokens, group_history_cap)`
+    // can shift dynamic quantization scales by 1-2 ULPs. Clearing only the truncated dirty tail
+    // (~6 ms) preserves 100% bit-exact output parity with a fresh full-clear run.
+    void clear_kv_cache_tail_range(int keep_tokens, int dirty_end_tokens)
+    {
+        if (device_kv_all_zero_ || keep_tokens <= 0) return;
+        const int start_tok = keep_tokens;
+        if (dirty_end_tokens <= start_tok) return;
+
+        struct KvClearRegion
+        {
+            void *addr;
+            size_t size;
+        };
+        std::vector<KvClearRegion> regions;
+        regions.reserve(16);
+
+        auto record_region = [&](const ax_runner_tensor_t *t) {
+            if (!t || !t->nSize) return;
+            void *addr = LLM_WADDR(*t);
+            if (!addr) return;
+            const size_t sz = (size_t)t->nSize;
+            for (auto &r : regions)
+            {
+                if (r.addr == addr)
+                {
+                    if (sz > r.size) r.size = sz;
+                    return;
+                }
+            }
+            regions.push_back({addr, sz});
+        };
+
+        const int n_layers = std::min(_attr.axmodel_num, (int)llama_layers.size());
+        for (int i = 0; i < n_layers; ++i)
+        {
+            if (is_linear_layer(i)) continue;
+            const int layer_kv = kv_cache_size_for_layer(i);
+            if (layer_kv <= 0) continue;
+            const size_t bytes_per_tok = (size_t)layer_kv * sizeof(unsigned short);
+            const size_t off_bytes = (size_t)start_tok * bytes_per_tok;
+
+            auto &lyr = llama_layers[(size_t)i];
+            const int devid = LLM_DEVID(lyr);
+            const int ng = lyr.layer.get_num_input_groups();
+            regions.clear();
+            for (int gid = 0; gid < ng; ++gid)
+            {
+                record_region(try_get_group_input_tensor(lyr.layer, gid, "K_cache"));
+                record_region(try_get_group_input_tensor(lyr.layer, gid, "V_cache"));
+            }
+            for (const auto &r : regions)
+            {
+                if (off_bytes >= r.size) continue;
+                const size_t end_bytes = std::min(r.size, (size_t)dirty_end_tokens * bytes_per_tok);
+                if (end_bytes > off_bytes)
+                {
+                    llm_memset(static_cast<unsigned char *>(r.addr) + off_bytes, 0, end_bytes - off_bytes, devid);
+                }
+            }
+        }
     }
 
     void drop_linear_state_snapshots_after(int token_len)
@@ -2300,7 +2382,7 @@ struct LLM::Impl : public IKvSlotHost {
 
     void ResetKVCache()
     {
-        last_tokens_ids.clear(); last_history_snapshot.clear(); run_input_token_ids.clear(); last_run_generated_token_ids.clear(); k_caches.clear(); v_caches.clear(); linear_state_snapshots_.clear(); precompute_len = 0; cached_mrope_next_pos = -1; active_prefill_pos_start = -1; active_token_pos_start = -1; reset_full_cache_slot_state();
+        last_tokens_ids.clear(); last_token_media_hashes_.clear(); last_history_media_turn_hashes_.clear(); last_history_snapshot.clear(); run_input_token_ids.clear(); last_run_generated_token_ids.clear(); k_caches.clear(); v_caches.clear(); linear_state_snapshots_.clear(); precompute_len = 0; cached_mrope_next_pos = -1; active_prefill_pos_start = -1; active_token_pos_start = -1; reset_full_cache_slot_state();
         decode_grpid = decode_grpids_.empty() ? 0 : decode_grpids_.back();
         _attr.prefill_grpid = prefill_grpids_.empty() ? 1 : prefill_grpids_.back();
         if (!_attr.prefill_max_kv_cache_num_grp.empty())

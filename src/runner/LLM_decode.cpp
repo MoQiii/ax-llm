@@ -1296,22 +1296,23 @@ std::vector<Content> LLM::Impl::Run(std::vector<Content> history,
     }
 
     std::vector<int> new_tokens;
+    std::vector<uint64_t> cur_token_media_hashes;
     std::string response_prefix;
     bool used_cached_text_turn = false;
     bool used_cached_media_turn = false;
+    const bool raw_history_prefix_match = !last_history_snapshot.empty() && is_history_prefix(last_history_snapshot, history);
+    const bool prior_media_consistent =
+        raw_history_prefix_match &&
+        axllm::mm_prefix::prior_history_media_matches(
+            last_history_media_turn_hashes_, history, effective_media_inputs, last_history_snapshot.size());
     size_t append_start = last_history_snapshot.size();
-    if (!last_history_snapshot.empty() && !is_history_prefix(last_history_snapshot, history))
+    if (!last_history_snapshot.empty() && (!raw_history_prefix_match || !prior_media_consistent))
     {
-        // Non-append TEXT histories (same system prompt, different question) can share a
-        // long common token prefix -- let token-level prefix reuse keep it instead of
-        // wiping the KV and recomputing the shared prefix every time. For VLM, keep the
-        // single-context reset: image placeholder token IDs are identical across different
-        // images, so a token-level prefix match would wrongly reuse a previous image's KV.
-        if (!kv_mgr_.multi_slot_active_request() && _attr.vlm_type != VLMType::None)
-        {
-            ALOGW("raw history not append. force ResetKVCache before request processing.");
-            ResetKVCache();
-        }
+        // Do not wipe KV upfront for VLM/Audio on non-append requests: per-token media
+        // signatures (`last_token_media_hashes_`) prevent reusing KV across different
+        // images/videos/audios while letting chunk-aligned pure-text prefixes (such as
+        // System prompts or rules placed before media) and identical-media prefixes
+        // reuse their device KV across ALL multimodal and text models.
         append_start = 0;
     }
 
@@ -1323,24 +1324,30 @@ std::vector<Content> LLM::Impl::Run(std::vector<Content> history,
         supports_cached_im_chat_turn_tokens() &&
         (!is_minicpm_v46_cache ||
          std::getenv("AXLLM_ENABLE_MINICPMV46_TEXT_KV_CACHE") != nullptr);
+    const bool raw_history_appended = raw_history_prefix_match && prior_media_consistent;
+    const bool raw_history_rollback =
+        !last_history_snapshot.empty() &&
+        is_history_prefix(history, last_history_snapshot) &&
+        axllm::mm_prefix::prior_history_media_matches(
+            last_history_media_turn_hashes_, history, effective_media_inputs, history.size());
+    const bool raw_history_modified = !last_history_snapshot.empty() && !raw_history_appended && !raw_history_rollback;
     const bool no_new_media_input = !has_new_media_input(effective_media_inputs, append_start);
     const bool cached_text_turn_requested = vision && vision->enabled() &&
                                             allow_cached_text_turn &&
-                                            !last_history_snapshot.empty() &&
+                                            raw_history_appended &&
+                                            append_start > 0 &&
                                             precompute_len > 0 &&
                                             no_new_media_input &&
                                             history.size() > append_start &&
                                             appended_history_is_text_only_user_turn(history, append_start);
     const bool cached_media_turn_requested = vision && vision->enabled() &&
                                              supports_cached_im_chat_turn_tokens() &&
-                                             !last_history_snapshot.empty() &&
+                                             raw_history_appended &&
+                                             append_start > 0 &&
                                              precompute_len > 0 &&
                                              !no_new_media_input &&
                                              history.size() > append_start &&
                                              appended_history_is_user_turn_with_media(history, append_start);
-    const bool raw_history_appended = !last_history_snapshot.empty() && is_history_prefix(last_history_snapshot, history);
-    const bool raw_history_rollback = !last_history_snapshot.empty() && is_history_prefix(history, last_history_snapshot);
-    const bool raw_history_modified = !last_history_snapshot.empty() && !raw_history_appended && !raw_history_rollback;
     if (raw_history_modified)
     {
         if (cached_text_turn_requested || cached_media_turn_requested)
@@ -1371,6 +1378,8 @@ std::vector<Content> LLM::Impl::Run(std::vector<Content> history,
             return history;
         }
         used_cached_text_turn = true;
+        cur_token_media_hashes = last_token_media_hashes_;
+        cur_token_media_hashes.resize(new_tokens.size(), 0);
         ALOGI("reuse cached KV for text-only turn: cached_tokens=%zu append_contents=%zu input_tokens=%zu, skip vision Prepare",
               last_tokens_ids.size(),
               history.size() - append_start,
@@ -1387,6 +1396,16 @@ std::vector<Content> LLM::Impl::Run(std::vector<Content> history,
         }
         has_vision_state = true;
         used_cached_media_turn = true;
+        cur_token_media_hashes = axllm::mm_prefix::build_token_media_hashes(
+            new_tokens.size(),
+            vision_state.pos2vision,
+            vision_state.vision_embed,
+            _attr.tokens_embed_size,
+            vision_state.deepstack_features,
+            vision_state.position_ids);
+        const size_t prior_copy = std::min(last_token_media_hashes_.size(), cur_token_media_hashes.size());
+        for (size_t i = 0; i < prior_copy; ++i)
+            cur_token_media_hashes[i] = last_token_media_hashes_[i];
         ALOGI("reuse cached KV for media turn: cached_tokens=%zu append_contents=%zu input_tokens=%zu",
               last_tokens_ids.size(),
               history.size() - append_start,
@@ -1403,8 +1422,12 @@ std::vector<Content> LLM::Impl::Run(std::vector<Content> history,
             for (const auto &m : effective_media_inputs) vmins.push_back({m.content_index, m.uris});
 
             vision::PromptBudget budget;
-            budget.last_tokens = last_tokens_ids;
-            budget.precompute_len = precompute_len;
+            const bool keep_prior_budget = raw_history_appended || raw_history_rollback;
+            if (keep_prior_budget)
+            {
+                budget.last_tokens = last_tokens_ids;
+                budget.precompute_len = precompute_len;
+            }
             budget.prefill_token_num = _attr.prefill_token_num;
             const int max_cap = !_attr.prefill_max_kv_cache_num_grp.empty()
                                     ? _attr.prefill_max_kv_cache_num_grp.back()
@@ -1413,7 +1436,7 @@ std::vector<Content> LLM::Impl::Run(std::vector<Content> history,
             budget.max_history_tokens = (_attr.prefill_token_num > 0)
                                             ? std::max(0, max_cap - _attr.prefill_token_num)
                                             : std::max(0, max_cap);
-            int remaining = std::max(0, max_cap - precompute_len);
+            int remaining = std::max(0, max_cap - budget.precompute_len);
             if (_attr.prefill_token_num > 0)
             {
                 remaining = ALIGN_DOWN(remaining, _attr.prefill_token_num);
@@ -1453,6 +1476,13 @@ std::vector<Content> LLM::Impl::Run(std::vector<Content> history,
             new_tokens = std::move(input_ids);
             vision_state = std::move(st);
             has_vision_state = true;
+            cur_token_media_hashes = axllm::mm_prefix::build_token_media_hashes(
+                new_tokens.size(),
+                vision_state.pos2vision,
+                vision_state.vision_embed,
+                _attr.tokens_embed_size,
+                vision_state.deepstack_features,
+                vision_state.position_ids);
         }
         else
         {
@@ -1466,16 +1496,24 @@ std::vector<Content> LLM::Impl::Run(std::vector<Content> history,
                       (int)_attr.vlm_type);
             }
             new_tokens = tokenizer->encode(history);
+            cur_token_media_hashes.assign(new_tokens.size(), 0);
         }
     }
     else if (!used_cached_text_turn && !used_cached_media_turn)
     {
         new_tokens = tokenizer->encode(history);
+        cur_token_media_hashes.assign(new_tokens.size(), 0);
     }
 
     last_run_prompt_token_num_ = (int)new_tokens.size();
     int offset = 0;
-    auto tokens_diff = diff_token_ids(last_tokens_ids, new_tokens, offset);
+    std::vector<int> tokens_diff;
+    offset = axllm::mm_prefix::media_safe_common_prefix_len(
+        last_tokens_ids,
+        last_token_media_hashes_,
+        new_tokens,
+        cur_token_media_hashes,
+        tokens_diff);
     const bool token_appended = (offset == (int)last_tokens_ids.size() && (int)new_tokens.size() >= (int)last_tokens_ids.size());
     const bool token_rollback = (offset == (int)new_tokens.size() && (int)new_tokens.size() <= (int)last_tokens_ids.size());
     const bool token_prefix_reuse = (!token_appended && !token_rollback &&
@@ -1541,9 +1579,12 @@ std::vector<Content> LLM::Impl::Run(std::vector<Content> history,
                 else
                 {
                     drop_linear_state_snapshots_after(keep);
+                    clear_kv_cache_tail_range(keep, std::max(prev_kv, prev_tokens) + std::max(1, _attr.prefill_token_num));
                     if (prev_tokens != keep) last_tokens_ids.resize((size_t)keep);
+                    if ((int)last_token_media_hashes_.size() > keep) last_token_media_hashes_.resize((size_t)keep);
                     if (precompute_len > keep) precompute_len = keep;
-                    if (cached_mrope_next_pos >= keep) cached_mrope_next_pos = -1;
+                    truncate_full_cache_slot_state(keep);
+                    if (keep < prev_kv || cached_mrope_next_pos >= keep) cached_mrope_next_pos = -1;
                     offset = keep;
                     tokens_diff.assign(new_tokens.begin() + keep, new_tokens.end());
                     ALOGI("token rollback: reuse KV prefix tokens=%d via linear snapshot (prev_tokens=%d prev_kv=%d) recompute_suffix=%zu",
@@ -1556,15 +1597,21 @@ std::vector<Content> LLM::Impl::Run(std::vector<Content> history,
         }
         else
         {
+            clear_kv_cache_tail_range(keep, std::max(prev_kv, prev_tokens) + std::max(1, _attr.prefill_token_num));
             if (prev_tokens != keep)
             {
                 last_tokens_ids.resize((size_t)keep);
+            }
+            if ((int)last_token_media_hashes_.size() > keep)
+            {
+                last_token_media_hashes_.resize((size_t)keep);
             }
             if (precompute_len > keep)
             {
                 precompute_len = keep;
             }
-            if (cached_mrope_next_pos >= keep)
+            truncate_full_cache_slot_state(keep);
+            if (keep < prev_kv || cached_mrope_next_pos >= keep)
             {
                 cached_mrope_next_pos = -1;
             }
@@ -1607,9 +1654,12 @@ std::vector<Content> LLM::Impl::Run(std::vector<Content> history,
             else
             {
                 drop_linear_state_snapshots_after(keep);
+                clear_kv_cache_tail_range(keep, std::max(prev_kv, prev_tokens) + std::max(1, _attr.prefill_token_num));
                 if (prev_tokens != keep) last_tokens_ids.resize((size_t)keep);
+                if ((int)last_token_media_hashes_.size() > keep) last_token_media_hashes_.resize((size_t)keep);
                 if (precompute_len > keep) precompute_len = keep;
-                if (cached_mrope_next_pos >= keep) cached_mrope_next_pos = -1;
+                truncate_full_cache_slot_state(keep);
+                if (keep < prev_kv || cached_mrope_next_pos >= keep) cached_mrope_next_pos = -1;
                 offset = keep;
                 tokens_diff.assign(new_tokens.begin() + keep, new_tokens.end());
                 ALOGI("token prefix reuse: reuse KV prefix tokens=%d via linear snapshot (prev_tokens=%d prev_kv=%d) recompute_suffix=%zu",
@@ -1636,15 +1686,21 @@ std::vector<Content> LLM::Impl::Run(std::vector<Content> history,
                 offset = keep;
                 tokens_diff.assign(new_tokens.begin() + keep, new_tokens.end());
             }
+            clear_kv_cache_tail_range(keep, std::max(prev_kv, prev_tokens) + std::max(1, _attr.prefill_token_num));
             if (prev_tokens != keep)
             {
                 last_tokens_ids.resize((size_t)keep);
+            }
+            if ((int)last_token_media_hashes_.size() > keep)
+            {
+                last_token_media_hashes_.resize((size_t)keep);
             }
             if (precompute_len > keep)
             {
                 precompute_len = keep;
             }
-            if (cached_mrope_next_pos >= keep)
+            truncate_full_cache_slot_state(keep);
+            if (keep < prev_kv || cached_mrope_next_pos >= keep)
             {
                 cached_mrope_next_pos = -1;
             }
@@ -1686,10 +1742,15 @@ std::vector<Content> LLM::Impl::Run(std::vector<Content> history,
                 keep = (keep / step) * step;
                 if (keep < 0) keep = 0;
             }
+            const int dirty_end = std::max(precompute_len, (int)last_tokens_ids.size()) + std::max(1, _attr.prefill_token_num);
+            clear_kv_cache_tail_range(keep, dirty_end);
             precompute_len = keep;
             offset = keep;
             tokens_diff.assign(new_tokens.begin() + keep, new_tokens.end());
             if ((int)last_tokens_ids.size() > keep) last_tokens_ids.resize((size_t)keep);
+            if ((int)last_token_media_hashes_.size() > keep) last_token_media_hashes_.resize((size_t)keep);
+            truncate_full_cache_slot_state(keep);
+            cached_mrope_next_pos = -1;
             ALOGI("identical re-query: reuse KV prefix tokens=%d recompute_suffix=%zu", keep, tokens_diff.size());
         }
         else { ResetKVCache(); precompute_len = 0; }
@@ -1798,9 +1859,13 @@ std::vector<Content> LLM::Impl::Run(std::vector<Content> history,
     }
     history.push_back({ASSISTANT, TEXT, reply});
     last_history_snapshot = history;
+    last_history_media_turn_hashes_ = axllm::mm_prefix::build_history_media_turn_hashes(history, effective_media_inputs);
     last_tokens_ids = std::move(cached_prefix_tokens);
     last_tokens_ids.insert(last_tokens_ids.end(), tokens_diff.begin(), tokens_diff.end());
     last_tokens_ids.insert(last_tokens_ids.end(), last_run_generated_token_ids.begin(), last_run_generated_token_ids.end());
+    cur_token_media_hashes.resize(offset + tokens_diff.size(), 0);
+    cur_token_media_hashes.insert(cur_token_media_hashes.end(), last_run_generated_token_ids.size(), 0ULL);
+    last_token_media_hashes_ = std::move(cur_token_media_hashes);
     // Chat-template normalization can make the returned history encode to a
     // different token stream than the raw stream consumed by the device. For
     // VLM follow-ups preserve that raw prefix (the vision state is authoritative);
@@ -1821,6 +1886,8 @@ std::vector<Content> LLM::Impl::Run(std::vector<Content> history,
             ALOGW("history/token cache prefix mismatch after generation; invalidate KV reuse");
             ResetKVCache();
             last_tokens_ids.clear();
+            last_token_media_hashes_.clear();
+            last_history_media_turn_hashes_.clear();
             cache_invalidated_after_generation = true;
         }
         last_history_snapshot = history;

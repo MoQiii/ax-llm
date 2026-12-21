@@ -64,12 +64,30 @@ inline SlotDecision decide_slot_by_tokens(const std::vector<KvCacheSlot> &slots,
     return d;
 }
 
+// Leading shared text bytes on the first non-identical turn when both sides place
+// text before media (`type == TEXT || !media_before_text`). Lets VLM multi-slot
+// selection route single-turn requests that embed a long static instruction prefix
+// directly in the user turn (before the image/audio) to the slot holding that prefix.
+inline int leading_reusable_text_bytes(const Content &lhs, const Content &rhs) {
+    if (lhs.role != rhs.role) return 0;
+    const bool lhs_text_first = (lhs.type == TEXT) || !lhs.media_before_text;
+    const bool rhs_text_first = (rhs.type == TEXT) || !rhs.media_before_text;
+    if (!lhs_text_first || !rhs_text_first) return 0;
+    const size_t n = std::min(lhs.data.size(), rhs.data.size());
+    size_t i = 0;
+    while (i < n && lhs.data[i] == rhs.data[i]) ++i;
+    return (int)i;
+}
+
+inline constexpr int kSlotReuseMinLeadingTextBytes = 64;
+
 // History-based selection (VLM path: tokenizing VLM history needs the expensive
 // vision Prepare, so match on the chat-history Content prefix instead). Used by
-// Qwen*-VL / MiniCPM-V etc. Share at least the system turn to reuse.
+// Qwen*-VL / MiniCPM-V / Gemma4VL / etc. Share at least one full turn (e.g. system
+// prompt) OR at least kSlotReuseMinLeadingTextBytes of text-before-media prefix.
 inline SlotDecision decide_slot_by_history(const std::vector<KvCacheSlot> &slots,
                                            const std::vector<Content> &history) {
-    int best = -1, best_common = 0;
+    int best = -1, best_common = 0, best_text_bytes = 0;
     uint64_t best_lru = 0;
     int free_slot = -1, lru_victim = 0;
     uint64_t lru_min = 0;
@@ -85,16 +103,37 @@ inline SlotDecision decide_slot_by_history(const std::vector<KvCacheSlot> &slots
         const int n = (int)std::min(h.size(), history.size());
         int common = 0;
         while (common < n && same_history_content(h[(size_t)common], history[(size_t)common])) ++common;
-        if (common > best_common || (common == best_common && s.lru > best_lru)) {
-            best_common = common; best = i; best_lru = s.lru;
+        int lead_bytes = 0;
+        if (common < n) {
+            lead_bytes = leading_reusable_text_bytes(h[(size_t)common], history[(size_t)common]);
+        } else if (common > 0) {
+            // If `common` matched a media turn whose text string is identical (even if the
+            // image differs), also count its text length so longer shared instructions win ties.
+            const auto &last_matched = history[(size_t)(common - 1)];
+            if (last_matched.type == TEXT || !last_matched.media_before_text)
+                lead_bytes = (int)last_matched.data.size();
+        }
+        const bool better =
+            (common > best_common) ||
+            (common == best_common && lead_bytes > best_text_bytes) ||
+            (common == best_common && lead_bytes == best_text_bytes && (common > 0 || lead_bytes > 0) && s.lru > best_lru) ||
+            (best < 0 && common == 0 && lead_bytes == 0);
+        if (better && (common > 0 || lead_bytes > 0)) {
+            best_common = common;
+            best_text_bytes = lead_bytes;
+            best = i;
+            best_lru = s.lru;
         }
     }
 
     SlotDecision d;
     d.shared = best_common;
-    if (best >= 0 && best_common >= 1) { d.chosen = best; d.fresh = false; }
+    if (best >= 0 && (best_common >= 1 || best_text_bytes >= kSlotReuseMinLeadingTextBytes)) {
+        d.chosen = best;
+        d.fresh = false;
+    }
     else if (free_slot >= 0) { d.chosen = free_slot; d.fresh = true; }
-    else if (best >= 0 && best_common > 0) { d.chosen = best; d.fresh = false; }
+    else if (best >= 0 && (best_common > 0 || best_text_bytes > 0)) { d.chosen = best; d.fresh = false; }
     else { d.chosen = lru_victim; d.fresh = true; }
     return d;
 }
