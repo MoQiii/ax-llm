@@ -140,6 +140,10 @@ struct CompiledGrammar {
     std::vector<GrammarElem> elems;
     std::vector<std::vector<AltSpan>> rules;
     uint32_t root_rule_id = 0;
+    // True for JSON grammars (`json_object` / `json_schema`): allows a single closing BPE token
+    // such as `"}\n"` or `"\n}\n"` to carry trailing ASCII whitespace once root `}` / `]` completes,
+    // immediately transitioning to the terminal complete state without an extra NPU decode step.
+    bool allow_eof_trailing_ws = false;
 };
 
 // Parse GBNF grammar text into a byte-level CompiledGrammar.
@@ -711,6 +715,7 @@ private:
 
         out = {};
         out.root_rule_id = root_it->second;
+        out.allow_eof_trailing_ws = (src_.find("# axllm:allow-eof-ws") != std::string::npos);
         out.rules.resize(raw_rules_.size());
         for (size_t id = 0; id < raw_rules_.size(); ++id)
         {
@@ -738,10 +743,12 @@ public:
     static std::string BuildJsonObjectGbnf()
     {
         std::ostringstream oss;
-        oss << "root    ::= wsl object\n"
+        oss << "# axllm:allow-eof-ws\n"
+            << "root    ::= wsl object\n"
             << "ws-sp4  ::= ( [ \\t] ( [ \\t] ( [ \\t] [ \\t]? )? )? )?\n"
+            << "ws-sp8  ::= ( [ \\t] ( [ \\t] ( [ \\t] ( [ \\t] ws-sp4 )? )? )? )?\n"
             << "wsl     ::= ( [ \\t\\n\\r] ( [ \\t] [ \\t]? )? )?\n"
-            << "ws      ::= ( [ \\t\\n\\r] ws-sp4 )?\n"
+            << "ws      ::= ( [ \\t\\n\\r] ws-sp8 )?\n"
             << "value   ::= object | array | string | number | boolean | null\n"
             << "object  ::= \"{\" ws ( member ( ws \",\" ws member )* )? ws \"}\"\n"
             << "member  ::= string ws \":\" ws value\n"
@@ -1357,10 +1364,12 @@ private:
         }
 
         std::ostringstream oss;
+        oss << "# axllm:allow-eof-ws\n";
         oss << "root   ::= wsl " << root_expr << "\n";
         oss << "ws-sp4 ::= ( [ \\t] ( [ \\t] ( [ \\t] [ \\t]? )? )? )?\n";
+        oss << "ws-sp8 ::= ( [ \\t] ( [ \\t] ( [ \\t] ( [ \\t] ws-sp4 )? )? )? )?\n";
         oss << "wsl    ::= ( [ \\t\\n\\r] ( [ \\t] [ \\t]? )? )?\n";
-        oss << "ws     ::= ( [ \\t\\n\\r] ws-sp4 )?\n";
+        oss << "ws     ::= ( [ \\t\\n\\r] ws-sp8 )?\n";
 
         for (const auto &kv : emitted_rules_)
         {
@@ -1451,8 +1460,10 @@ public:
         post_think_ws_bytes_ = 0;
         if (starts_in_thinking_)
             gate_mode_ = GateMode::InThinkTag;
-        else
+        else if (allow_channel_thought_)
             gate_mode_ = GateMode::CheckLeadingTag;
+        else
+            gate_mode_ = GateMode::ActiveGrammar;
     }
 
     bool active() const { return grammar_ != nullptr && vocab_ != nullptr; }
@@ -1677,13 +1688,7 @@ private:
             return {GateProbe::NormalContent, buf};
         }
         const std::string rest = buf.substr(first);
-        static const std::string kThinkOpen = "<think>";
-        static const std::string kChanOpen  = "<|channel>";
-
-        if (rest.compare(0, kThinkOpen.size(), kThinkOpen) == 0)
-            return {GateProbe::EnteredThink, rest.substr(kThinkOpen.size())};
-        if (kThinkOpen.compare(0, rest.size(), rest) == 0)
-            return {GateProbe::NeedMore, {}};
+        static const std::string kChanOpen = "<|channel>";
 
         if (allow_channel_thought_)
         {
@@ -1780,6 +1785,25 @@ private:
         return !next_stacks.empty();
     }
 
+    static bool has_completed_stack(const std::vector<Stack> &sts)
+    {
+        for (const auto &s : sts)
+        {
+            if (s.empty()) return true;
+        }
+        return false;
+    }
+
+    static bool is_all_ascii_ws(const char *p, size_t n)
+    {
+        for (size_t i = 0; i < n; ++i)
+        {
+            const char c = p[i];
+            if (c != ' ' && c != '\t' && c != '\n' && c != '\r') return false;
+        }
+        return true;
+    }
+
     bool accepts_bytes(const std::vector<Stack> &start_stacks, const char *data, size_t len) const
     {
         if (len == 0) return !start_stacks.empty();
@@ -1794,14 +1818,28 @@ private:
                 break;
             }
         }
-        if (!first_ok) return false;
+        if (!first_ok)
+        {
+            return grammar_->allow_eof_trailing_ws &&
+                   has_completed_stack(start_stacks) &&
+                   is_all_ascii_ws(data, len);
+        }
         if (len == 1) return true; // Any matching ByteSet transitions to a valid continuation or EndAlt!
 
         std::vector<Stack> cur = start_stacks;
         std::vector<Stack> nxt;
         for (size_t i = 0; i < len; ++i)
         {
-            if (!step_byte(cur, (uint8_t)data[i], nxt)) return false;
+            if (!step_byte(cur, (uint8_t)data[i], nxt))
+            {
+                if (grammar_->allow_eof_trailing_ws &&
+                    has_completed_stack(cur) &&
+                    is_all_ascii_ws(data + i, len - i))
+                {
+                    return true;
+                }
+                return false;
+            }
             cur.swap(nxt);
         }
         return !cur.empty();
@@ -1814,6 +1852,13 @@ private:
         {
             if (!step_byte(stacks_, (uint8_t)data[i], nxt))
             {
+                if (grammar_->allow_eof_trailing_ws &&
+                    has_completed_stack(stacks_) &&
+                    is_all_ascii_ws(data + i, len - i))
+                {
+                    stacks_.assign(1, Stack{});
+                    return;
+                }
                 stacks_.clear();
                 return;
             }

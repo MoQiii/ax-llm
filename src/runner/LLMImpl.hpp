@@ -1964,7 +1964,6 @@ struct LLM::Impl : public IKvSlotHost {
         if (tokenizer)
         {
             const std::vector<Content> probe = {
-                {SYSTEM, TEXT, "S"},
                 {USER, TEXT, "U"},
             };
             const std::string without_gen = tokenizer->apply_chat_template(probe, false);

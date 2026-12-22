@@ -64,6 +64,7 @@ public:
         vocab.push_back("<channel|>");            // 270
         vocab.push_back("");                      // 271: non-stop empty special token (must be blocked!)
         vocab.push_back("\n\n");                  // 272: Qwen3/Qwen3.5 double-newline after </think>
+        vocab.push_back("\n}\n");                 // 273: GPT-2/SmolVLM2/Llama merged closing brace + trailing newline BPE token
     }
 
     bool load(const std::string) override { return true; }
@@ -117,6 +118,8 @@ int main()
         GrammarMatcher m;
         CHECK(m.Init(cg, vtbl, false, false), "init json_object matcher");
         CHECK(!m.AcceptsToken(257), "json_object rejects ```json markdown fence at start");
+        CHECK(!m.AcceptsToken(1 + (int)'<'), "non-thinking json_object strictly rejects '<' at start");
+        CHECK(!m.AcceptsToken(266), "non-thinking json_object strictly rejects <think> at start");
         CHECK(!m.AcceptsToken(271), "json_object rejects empty non-stop control token");
         CHECK(!m.AcceptsToken(0),   "json_object rejects premature EOS at start");
         CHECK(m.AcceptsToken(258),  "json_object accepts '{\"result\":' BPE token");
@@ -247,8 +250,9 @@ int main()
             CHECK(GbnfCompiler::Compile(mg, *mcg, me), ("compile math GBNF: " + me).c_str());
 
             GrammarMatcher m1; m1.Init(mcg, vtbl);
-            CHECK(feed_string_bytes(m1, "{\n    \"product\": 888\n}") && m1.is_complete_and_terminal(),
-                  "pretty-printed multi-line JSON with trailing '\\n}' completes and terminates");
+            CHECK(feed_string_bytes(m1, "{\n    \"product\": 888") &&
+                  m1.AcceptsToken(273) && (m1.AcceptToken(273), m1.is_complete_and_terminal()),
+                  "pretty-printed JSON accepts merged '\\n}\\n' BPE token and immediately reaches terminal state");
 
             GrammarMatcher m2; m2.Init(mcg, vtbl);
             CHECK(!feed_string_bytes(m2, "{\"product\": 88888888888888888888}"),
