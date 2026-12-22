@@ -215,6 +215,22 @@ static inline bool tokenizer_uses_hidden_channel_markup(const std::string &token
     return tokenizer_type == "Gemma4" || tokenizer_type == "Gemma4VL";
 }
 
+// Tokenizers whose assistant turn does NOT pre-open `<think>` in the prompt,
+// yet natively emit an atomic `<think>` token at generation start when thinking
+// is enabled or left at model default (`ThinkingMode::Unspecified`).
+static inline bool tokenizer_emits_leading_think_by_default(const std::string &tokenizer_type)
+{
+    return tokenizer_type == "Qwen3" ||
+           tokenizer_type == "SmolLM3" ||
+           tokenizer_type == "MiniCPM5" ||
+           tokenizer_type == "GLM5" ||
+           tokenizer_type == "GLM5VL" ||
+           tokenizer_type == "KimiK25" ||
+           tokenizer_type == "KimiK25VL" ||
+           tokenizer_type == "MiniMaxM2" ||
+           tokenizer_type == "MiniMaxM2VL";
+}
+
 static inline std::string strip_hidden_channel_sections(const std::string &text)
 {
     ChannelSectionFilter filter;
@@ -236,6 +252,7 @@ struct LLM::Impl : public IKvSlotHost {
     std::vector<int> last_tokens_ids;
     std::vector<int> uncommitted_generated_tail_ids_;
     bool last_run_grammar_early_stop_ = false;
+    ThinkingMode active_thinking_mode_ = ThinkingMode::Unspecified;
     std::shared_ptr<axllm::grammar::VocabByteTable> grammar_vocab_table_;
     std::unordered_map<std::string, std::shared_ptr<const axllm::grammar::CompiledGrammar>> compiled_grammar_cache_;
     std::vector<uint64_t> last_token_media_hashes_;
@@ -648,7 +665,10 @@ struct LLM::Impl : public IKvSlotHost {
         }
         if (!grammar_vocab_table_ || grammar_vocab_table_->vocab_size != _attr.tokens_embed_num)
         {
-            grammar_vocab_table_ = axllm::grammar::VocabByteTable::Build(tokenizer, _attr.tokens_embed_num);
+            const int file_vocab_cap =
+                axllm::grammar::VocabByteTable::ProbeTokenizerFileVocabLimit(_attr.url_tokenizer_model);
+            grammar_vocab_table_ =
+                axllm::grammar::VocabByteTable::Build(tokenizer, _attr.tokens_embed_num, file_vocab_cap);
         }
 
         std::shared_ptr<const axllm::grammar::CompiledGrammar> cg;
@@ -670,8 +690,17 @@ struct LLM::Impl : public IKvSlotHost {
 
         const bool allow_channel = tokenizer_uses_hidden_channel_markup(_attr.tokenizer_type);
         const bool effective_starts_in_think = !allow_channel && starts_in_thinking;
+        bool allow_leading_think = false;
+        if (!allow_channel && !effective_starts_in_think && active_thinking_mode_ != ThinkingMode::NoThink)
+        {
+            if (active_thinking_mode_ == ThinkingMode::Think && tokenizer && tokenizer->supports_thinking_toggle())
+                allow_leading_think = true;
+            else if (active_thinking_mode_ == ThinkingMode::Unspecified &&
+                     tokenizer_emits_leading_think_by_default(_attr.tokenizer_type))
+                allow_leading_think = true;
+        }
         auto matcher = std::make_shared<axllm::grammar::GrammarMatcher>();
-        if (!matcher->Init(std::move(cg), grammar_vocab_table_, effective_starts_in_think, allow_channel))
+        if (!matcher->Init(std::move(cg), grammar_vocab_table_, effective_starts_in_think, allow_channel, allow_leading_think))
         {
             err = "failed to initialize grammar state machine";
             return false;

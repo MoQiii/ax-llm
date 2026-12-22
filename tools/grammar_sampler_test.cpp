@@ -84,9 +84,17 @@ public:
     }
     std::string decode(int id) override
     {
+        if (strict_bounds && (id < 0 || id >= (int)vocab.size()))
+        {
+            out_of_bounds_called = true;
+            return {};
+        }
         if (id < 0 || id >= (int)vocab.size()) return {};
         return vocab[(size_t)id];
     }
+
+    bool strict_bounds = false;
+    bool out_of_bounds_called = false;
 };
 
 static bool feed_string_bytes(axllm::grammar::GrammarMatcher &m, const std::string &s)
@@ -285,13 +293,39 @@ int main()
         {
             GrammarMatcher m;
             m.Init(cg, vtbl, /*starts_in_thinking_block=*/false, /*allow_channel_thought_block=*/true);
-            CHECK(m.AcceptsToken(269), "Gemma4 mode allows <|channel>thought opener");
+            CHECK(!m.AcceptsToken(1 + (int)'<'), "Gemma4 mode strictly rejects partial 1-byte '<' BPE token (prevents fake-tag swallow)");
+            CHECK(m.AcceptsToken(269), "Gemma4 mode allows atomic <|channel>thought opener");
             m.AcceptToken(269);
             m.AcceptToken(267);
             m.AcceptToken(270); // "<channel|>"
             CHECK(!m.AcceptsToken(257), "after <channel|>, ```json fence is strictly blocked");
             CHECK(feed_string_bytes(m, "{\"gemma\":true}") && m.is_complete_and_terminal(),
                   "after <channel|>, valid JSON object completes and terminates");
+
+            // Gemma4 non-thinking fallback: if model prefers direct JSON '{' over <|channel>, transitions cleanly
+            GrammarMatcher m_direct;
+            m_direct.Init(cg, vtbl, /*starts_in_thinking_block=*/false, /*allow_channel_thought_block=*/true);
+            CHECK(feed_string_bytes(m_direct, "{\"direct\":1}") && m_direct.is_complete_and_terminal(),
+                  "Gemma4 mode also accepts direct JSON object when model skips <|channel>");
+        }
+
+        // Qwen3 / SmolLM3 / MiniCPM5 atomic leading `<think>` (prompt did NOT pre-open `<think>`)
+        {
+            GrammarMatcher m;
+            m.Init(cg, vtbl, /*starts_in_thinking_block=*/false, /*allow_channel_thought_block=*/false, /*allow_leading_think_block=*/true);
+            CHECK(!m.AcceptsToken(1 + (int)'<'), "leading-<think> mode strictly rejects partial 1-byte '<' BPE token");
+            CHECK(!m.AcceptsToken(257), "leading-<think> mode strictly rejects ```json fence");
+            CHECK(m.AcceptsToken(266), "leading-<think> mode accepts atomic <think> special token");
+            m.AcceptToken(266);
+            m.AcceptToken(267);
+            m.AcceptToken(268); // "</think>\n"
+            CHECK(feed_string_bytes(m, "{\"qwen3\":42}") && m.is_complete_and_terminal(),
+                  "leading-<think> mode enforces JSON after </think> and terminates");
+
+            GrammarMatcher m_direct;
+            m_direct.Init(cg, vtbl, /*starts_in_thinking_block=*/false, /*allow_channel_thought_block=*/false, /*allow_leading_think_block=*/true);
+            CHECK(feed_string_bytes(m_direct, "{\"instruct\":true}") && m_direct.is_complete_and_terminal(),
+                  "leading-<think> mode also accepts direct JSON on Instruct checkpoints");
         }
 
         // 5. End-to-end LLMPostprocess::apply_bf16 (greedy) & apply (stochastic) integration
@@ -330,6 +364,30 @@ int main()
                   "LLMPostprocess reaches deterministic terminal state on closing '}'");
             post.clear_request_sampling_override();
             post.clear_grammar_matcher();
+        }
+
+        // 6. NPU-padded `tokens_embed_num > file_vocab_size` (e.g. SentencePiece PaddleOCR-VL 101316 -> 103424)
+        {
+            const std::string tmp_tok = "/tmp/axllm_grammar_test_sp_header.txt";
+            {
+                std::ofstream out(tmp_tok);
+                out << "430 0\n2 1 0\n0 1 2\n" << tok->vocab.size() << "\n";
+            }
+            const int probed = VocabByteTable::ProbeTokenizerFileVocabLimit(tmp_tok);
+            std::remove(tmp_tok.c_str());
+            CHECK(probed == (int)tok->vocab.size(), "ProbeTokenizerFileVocabLimit parses 430 header vocab count");
+
+            tok->strict_bounds = true;
+            tok->out_of_bounds_called = false;
+            const int padded_embed_num = (int)tok->vocab.size() + 2048;
+            auto padded_vtbl = VocabByteTable::Build(tok, padded_embed_num, probed);
+            CHECK(!tok->out_of_bounds_called,
+                  "VocabByteTable::Build never calls decode(id) on NPU-padded tail IDs >= file_vocab");
+            CHECK(padded_vtbl->vocab_size == padded_embed_num &&
+                  padded_vtbl->is_usable[(size_t)tok->vocab.size()] == 0 &&
+                  padded_vtbl->is_usable[(size_t)padded_embed_num - 1] == 0,
+                  "NPU-padded tail token IDs remain masked out (is_usable == 0)");
+            tok->strict_bounds = false;
         }
     }
 

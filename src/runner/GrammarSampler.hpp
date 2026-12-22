@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <sstream>
@@ -48,10 +49,42 @@ struct VocabByteTable {
     std::vector<uint8_t> is_usable; // non-stop AND non-empty piece
     int primary_eos_id = -1;
 
-    static std::shared_ptr<VocabByteTable> Build(const std::shared_ptr<BaseTokenizer> &tok, int vocab_n)
+    // Probe the unpadded vocabulary count from a tokenizer.axera `.txt` asset (`430 <type>` header).
+    // NPU-compiled models often pad `tokens_embed_num` up to a hardware alignment multiple (e.g.
+    // PaddleOCR-VL-1.5 pads 101,316 SentencePiece tokens to `tokens_embed_num = 103,424`), while
+    // `Sentencepiece::decode(id)` indexes `sentence_pieces_[id]` without a bounds check.
+    // Capping `decode(id)` at the true file vocab length prevents out-of-bounds reads AND keeps all
+    // padded tail IDs `[decode_limit .. vocab_n - 1]` marked `is_usable = 0` (masked out during sampling).
+    static int ProbeTokenizerFileVocabLimit(const std::string &tokenizer_path)
+    {
+        if (tokenizer_path.empty()) return -1;
+        std::ifstream f(tokenizer_path);
+        if (!f.is_open()) return -1;
+        std::string line;
+        if (!std::getline(f, line)) return -1;
+        std::istringstream l1(line);
+        int magic = 0, tok_type = -1;
+        if (!(l1 >> magic >> tok_type) || magic != 430) return -1;
+        // Skip line 2 (`<special_num> <stop_num> <prefix_num>`) and line 3 (`<ids...>`)
+        if (!std::getline(f, line)) return -1;
+        if (!std::getline(f, line)) return -1;
+        if (!std::getline(f, line)) return -1;
+        std::istringstream l4(line);
+        int file_vocab = -1;
+        if (!(l4 >> file_vocab) || file_vocab <= 0) return -1;
+        return file_vocab;
+    }
+
+    static std::shared_ptr<VocabByteTable> Build(const std::shared_ptr<BaseTokenizer> &tok,
+                                                 int vocab_n,
+                                                 int decode_vocab_limit = -1)
     {
         auto tbl = std::make_shared<VocabByteTable>();
         if (!tok || vocab_n <= 0) return tbl;
+
+        const int decode_limit = (decode_vocab_limit > 0 && decode_vocab_limit < vocab_n)
+                                     ? decode_vocab_limit
+                                     : vocab_n;
 
         tbl->vocab_size = vocab_n;
         tbl->pieces.resize((size_t)vocab_n);
@@ -68,7 +101,7 @@ struct VocabByteTable {
             }
         }
 
-        for (int id = 0; id < vocab_n; ++id)
+        for (int id = 0; id < decode_limit; ++id)
         {
             if (!tbl->is_stop[(size_t)id] && tok->is_stop(id))
             {
@@ -1435,7 +1468,8 @@ public:
     bool Init(std::shared_ptr<const CompiledGrammar> grammar,
               std::shared_ptr<const VocabByteTable> vocab,
               bool starts_in_thinking_block = false,
-              bool allow_channel_thought_block = false)
+              bool allow_channel_thought_block = false,
+              bool allow_leading_think_block = false)
     {
         grammar_ = std::move(grammar);
         vocab_ = std::move(vocab);
@@ -1443,6 +1477,7 @@ public:
 
         starts_in_thinking_ = starts_in_thinking_block;
         allow_channel_thought_ = allow_channel_thought_block;
+        allow_leading_think_ = allow_leading_think_block;
         Reset();
         return !stacks_.empty();
     }
@@ -1460,7 +1495,7 @@ public:
         post_think_ws_bytes_ = 0;
         if (starts_in_thinking_)
             gate_mode_ = GateMode::InThinkTag;
-        else if (allow_channel_thought_)
+        else if (allow_channel_thought_ || allow_leading_think_)
             gate_mode_ = GateMode::CheckLeadingTag;
         else
             gate_mode_ = GateMode::ActiveGrammar;
@@ -1522,16 +1557,18 @@ public:
             return accepts_bytes(stacks_, piece.data() + first, piece.size() - first);
         }
 
-        // At generation start, check if the model is opening `<think>` or `<|channel>`
+        // At generation start, check if the model is opening an atomic `<think>` or `<|channel>` special token.
+        // We never accept partial 1-byte `'<'` prefixes (`NeedMore`): both `<think>` and `<|channel>` are single
+        // special tokens in every supported tokenizer, and allowing partial `'<'` prefixes lets non-thinking BPE
+        // subwords spell fake tags that hijack or deadlock generation.
         if (gate_mode_ == GateMode::CheckLeadingTag && !vocab_->is_stop[(size_t)token_id])
         {
             if (!vocab_->is_usable[(size_t)token_id]) return false;
-            const std::string cand = gate_buf_ + vocab_->pieces[(size_t)token_id];
-            const GateProbe p = probe_leading_gate(cand);
-            if (p.kind == GateProbe::NeedMore || p.kind == GateProbe::EnteredThink || p.kind == GateProbe::EnteredChannel)
+            const std::string &piece = vocab_->pieces[(size_t)token_id];
+            const GateProbe p = probe_leading_gate(piece);
+            if (p.kind == GateProbe::EnteredThink || p.kind == GateProbe::EnteredChannel)
                 return true;
-            // Otherwise `p.remainder` must be accepted by the initial grammar stacks!
-            return accepts_bytes(stacks_, p.remainder.data(), p.remainder.size());
+            return accepts_bytes(stacks_, piece.data(), piece.size());
         }
 
         if (vocab_->is_stop[(size_t)token_id])
@@ -1621,18 +1658,14 @@ public:
 
         if (gate_mode_ == GateMode::CheckLeadingTag)
         {
-            gate_buf_ += piece;
-            const GateProbe p = probe_leading_gate(gate_buf_);
-            if (p.kind == GateProbe::NeedMore) return;
+            const GateProbe p = probe_leading_gate(piece);
             if (p.kind == GateProbe::EnteredThink)
             {
                 gate_mode_ = GateMode::InThinkTag;
-                const std::string rem = p.remainder;
                 gate_buf_.clear();
-                if (!rem.empty())
+                if (!p.remainder.empty())
                 {
-                    // Re-feed remainder in InThinkTag mode in case </think> was in the same chunk
-                    gate_buf_ = rem;
+                    gate_buf_ = p.remainder;
                     const size_t close = gate_buf_.find("</think>");
                     if (close != std::string::npos)
                     {
@@ -1649,13 +1682,26 @@ public:
             if (p.kind == GateProbe::EnteredChannel)
             {
                 gate_mode_ = GateMode::InChannelTag;
-                gate_buf_ = p.remainder;
+                gate_buf_.clear();
+                if (!p.remainder.empty())
+                {
+                    gate_buf_ = p.remainder;
+                    const size_t close = gate_buf_.find("<channel|>");
+                    if (close != std::string::npos)
+                    {
+                        std::string tail = gate_buf_.substr(close + 10);
+                        const size_t first = tail.find_first_not_of(" \t\r\n");
+                        gate_buf_.clear();
+                        if (first == std::string::npos) { gate_mode_ = GateMode::StripPostThinkWs; return; }
+                        gate_mode_ = GateMode::ActiveGrammar;
+                        advance_bytes_inplace(tail.data() + first, tail.size() - first);
+                    }
+                }
                 return;
             }
             gate_mode_ = GateMode::ActiveGrammar;
-            const std::string rem = p.remainder;
             gate_buf_.clear();
-            advance_bytes_inplace(rem.data(), rem.size());
+            advance_bytes_inplace(piece.data(), piece.size());
             return;
         }
 
@@ -1674,31 +1720,27 @@ private:
     };
 
     struct GateProbe {
-        enum Kind { NormalContent, NeedMore, EnteredThink, EnteredChannel } kind = NormalContent;
+        enum Kind { NormalContent, EnteredThink, EnteredChannel } kind = NormalContent;
         std::string remainder;
     };
 
-    GateProbe probe_leading_gate(const std::string &buf) const
+    GateProbe probe_leading_gate(const std::string &piece) const
     {
-        const size_t first = buf.find_first_not_of(" \t\r\n");
+        const size_t first = piece.find_first_not_of(" \t\r\n");
         if (first == std::string::npos)
-        {
-            // Keep bounded leading whitespace check; if grammar itself rejects whitespace, fall through after 2 bytes
-            if (buf.size() <= 2) return {GateProbe::NeedMore, {}};
-            return {GateProbe::NormalContent, buf};
-        }
-        const std::string rest = buf.substr(first);
+            return {GateProbe::NormalContent, piece};
+
+        const std::string rest = piece.substr(first);
+        static const std::string kThinkOpen = "<think>";
         static const std::string kChanOpen = "<|channel>";
 
-        if (allow_channel_thought_)
-        {
-            if (rest.compare(0, kChanOpen.size(), kChanOpen) == 0)
-                return {GateProbe::EnteredChannel, rest.substr(kChanOpen.size())};
-            if (kChanOpen.compare(0, rest.size(), rest) == 0)
-                return {GateProbe::NeedMore, {}};
-        }
+        if (allow_leading_think_ && rest.compare(0, kThinkOpen.size(), kThinkOpen) == 0)
+            return {GateProbe::EnteredThink, rest.substr(kThinkOpen.size())};
 
-        return {GateProbe::NormalContent, buf};
+        if (allow_channel_thought_ && rest.compare(0, kChanOpen.size(), kChanOpen) == 0)
+            return {GateProbe::EnteredChannel, rest.substr(kChanOpen.size())};
+
+        return {GateProbe::NormalContent, piece};
     }
 
     static constexpr int kMaxRecursionDepth = 96;
@@ -1871,6 +1913,7 @@ private:
     std::vector<Stack> stacks_;
     bool starts_in_thinking_ = false;
     bool allow_channel_thought_ = false;
+    bool allow_leading_think_ = false;
     GateMode gate_mode_ = GateMode::ActiveGrammar;
     std::string gate_buf_;
     size_t post_think_ws_bytes_ = 0;
