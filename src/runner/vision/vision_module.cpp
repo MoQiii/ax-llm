@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <regex>
 #include <numeric>
 #include <sstream>
@@ -584,6 +585,16 @@ static void build_video_fresh_history(const std::vector<Content>& history_in,
     history_out.push_back(history_in[keep_index]);
 }
 
+struct StagedImagePreproc {
+    ImagePreproc pp;
+    axcv::Mat classic_rgb; // pre-resized + BGR->RGB converted Mat when pp.mode == ClassicMat
+};
+
+struct StagedImageEntry {
+    std::shared_ptr<StagedImagePreproc> data;
+    int ref_count = 0;
+};
+
 struct VisionModule::Impl {
     ax_runner_t encoder;
     bool encoder_inited = false;
@@ -591,6 +602,17 @@ struct VisionModule::Impl {
 
     // For "classic image encoder" layout detection.
     int input_is_nchw = -1; // 1=NCHW float32, 0=NHWC u8, -1=unknown
+
+    // Synchronizes `image_cache_` / `image_cache_lru_*` across PrefetchImagesCpu and EncodeForContent.
+    std::mutex cache_mu;
+    // Serializes concurrent background CPU OpenMP image preprocessors so at most one queued
+    // request runs multi-core resize/patchify concurrently with NPU inference.
+    std::mutex preproc_worker_mu;
+    // Protects `staged_preproc` / `staged_order`.
+    std::mutex preproc_stage_mu;
+    std::unordered_map<std::string, StagedImageEntry> staged_preproc;
+    std::list<std::string> staged_order;
+    static constexpr size_t kMaxStagedImages = 16;
 };
 
 static bool env_flag_false(const char* v)
@@ -1386,18 +1408,13 @@ static bool encode_block_u8(ax_runner_t& enc, int devid, int out_is_bf16,
     return true;
 }
 
-static bool encode_classic_image(ax_runner_t& enc, int devid, int out_is_bf16, int input_is_nchw,
-                                 int tgt_w, int tgt_h,
-                                 const axcv::Mat& img_bgr,
-                                 std::vector<unsigned short>& out_bf16,
-                                 std::string& err)
+static bool encode_classic_image_rgb(ax_runner_t& enc, int devid, int out_is_bf16, int input_is_nchw,
+                                     int tgt_w, int tgt_h,
+                                     const axcv::Mat& dst,
+                                     std::vector<unsigned short>& out_bf16,
+                                     std::string& err)
 {
-    if (axcv::empty(img_bgr)) { err = "empty image"; return false; }
-
-    axcv::Mat dst_rs;
-    axcv::resize(img_bgr, dst_rs, tgt_w, tgt_h);
-    axcv::Mat dst;
-    axcv::cvtColorBGR2RGB(dst_rs, dst);
+    if (axcv::empty(dst)) { err = "empty image"; return false; }
 
     const auto& in0 = enc.get_input(0);
 
@@ -1500,6 +1517,161 @@ static bool encode_classic_image(ax_runner_t& enc, int devid, int out_is_bf16, i
     return true;
 }
 
+static bool preprocess_classic_image_rgb(const axcv::Mat& img_bgr,
+                                         int tgt_w, int tgt_h,
+                                         axcv::Mat& out_rgb,
+                                         std::string& err)
+{
+    if (axcv::empty(img_bgr)) { err = "empty image"; return false; }
+    axcv::Mat dst_rs;
+    axcv::resize(img_bgr, dst_rs, tgt_w, tgt_h);
+    axcv::cvtColorBGR2RGB(dst_rs, out_rgb);
+    return !axcv::empty(out_rgb);
+}
+
+static bool encode_classic_image(ax_runner_t& enc, int devid, int out_is_bf16, int input_is_nchw,
+                                 int tgt_w, int tgt_h,
+                                 const axcv::Mat& img_bgr,
+                                 std::vector<unsigned short>& out_bf16,
+                                 std::string& err)
+{
+    axcv::Mat dst;
+    if (!preprocess_classic_image_rgb(img_bgr, tgt_w, tgt_h, dst, err)) return false;
+    return encode_classic_image_rgb(enc, devid, out_is_bf16, input_is_nchw, tgt_w, tgt_h, dst, out_bf16, err);
+}
+
+void VisionModule::PrefetchImagesCpu(const std::vector<Content>& history_in,
+                                     const std::vector<MediaInputs>& media_inputs,
+                                     std::vector<std::string>& out_staged_keys)
+{
+    if (!enabled_ || !impl_ || !impl_->encoder_inited || !adapter_ || media_inputs.empty()) return;
+    if (vision_width_ <= 0 || vision_height_ <= 0) return;
+
+    // In multi-turn conversations (where `history_in` already contains an ASSISTANT turn),
+    // only prefetch IMAGE media belonging to turns appended AFTER the last ASSISTANT turn.
+    // Prior-turn images are normally served by KV prefix cache without re-running VisionModule::Prepare.
+    bool has_assistant = false;
+    size_t last_assistant_idx = 0;
+    for (size_t i = 0; i < history_in.size(); ++i) {
+        if (history_in[i].role == ASSISTANT) {
+            has_assistant = true;
+            last_assistant_idx = i;
+        }
+    }
+
+    std::vector<std::string> image_files;
+    for (const auto& m : media_inputs) {
+        if (m.content_index >= history_in.size()) continue;
+        if (has_assistant && m.content_index <= last_assistant_idx) continue;
+        if (history_in[m.content_index].type != IMAGE) continue;
+        for (const auto& uri : m.uris) {
+            if (is_file(uri)) {
+                image_files.push_back(uri);
+            } else if (is_directory(uri)) {
+                auto files = list_files(uri);
+                image_files.insert(image_files.end(), files.begin(), files.end());
+            }
+        }
+    }
+    if (image_files.empty()) return;
+
+    VisionParams vp_img;
+    vp_img.width = vision_width_;
+    vp_img.height = vision_height_;
+    vp_img.patch_size = patch_size_;
+    vp_img.temporal_patch_size = temporal_patch_size_;
+    vp_img.spatial_merge_size = spatial_merge_size_;
+
+    const bool mem_cache_enabled = cache_enabled_ && image_cache_max_entries_ > 0;
+
+    // Serialize background OpenMP CPU preprocessors so queued HTTP requests preprocess
+    // one-by-one alongside NPU execution without CPU thread oversubscription or DDR spikes.
+    std::lock_guard<std::mutex> worker_lock(impl_->preproc_worker_mu);
+
+    for (const auto& file : image_files) {
+        const std::string key = make_image_cache_key(cache_key_prefix_, file);
+
+        if (cache_enabled_) {
+            if (mem_cache_enabled) {
+                std::lock_guard<std::mutex> cache_lock(impl_->cache_mu);
+                if (image_cache_.find(key) != image_cache_.end()) continue;
+            }
+            if (!cache_dir_.empty()) {
+                std::error_code ec;
+                const auto disk_file = std::filesystem::path(cache_dir_) / (to_hex_u64(fnv1a64_str(key)) + ".bin");
+                if (std::filesystem::exists(disk_file, ec) && !ec) continue;
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> stage_lock(impl_->preproc_stage_mu);
+            auto it = impl_->staged_preproc.find(key);
+            if (it != impl_->staged_preproc.end() && it->second.data) {
+                it->second.ref_count += 1;
+                out_staged_keys.push_back(key);
+                continue;
+            }
+        }
+
+        axcv::Mat img = imread_with_webp_fallback(file, axcv::IMREAD_COLOR, nullptr);
+        if (axcv::empty(img)) continue;
+
+        auto staged = std::make_shared<StagedImagePreproc>();
+        std::string pp_err;
+        if (!adapter_->preprocessImage(img, vp_img, staged->pp, pp_err)) continue;
+        if (staged->pp.mode == ImagePreproc::ClassicMat) {
+            if (!preprocess_classic_image_rgb(img, vision_width_, vision_height_, staged->classic_rgb, pp_err)) {
+                continue;
+            }
+        }
+        // Release full-resolution source Mat immediately before inserting staged blocks.
+        img = axcv::Mat();
+
+        {
+            std::lock_guard<std::mutex> stage_lock(impl_->preproc_stage_mu);
+            auto it = impl_->staged_preproc.find(key);
+            if (it != impl_->staged_preproc.end() && it->second.data) {
+                it->second.ref_count += 1;
+            } else {
+                while (impl_->staged_preproc.size() >= Impl::kMaxStagedImages && !impl_->staged_order.empty()) {
+                    auto victim_it = impl_->staged_order.end();
+                    for (auto lit = impl_->staged_order.begin(); lit != impl_->staged_order.end(); ++lit) {
+                        auto sit = impl_->staged_preproc.find(*lit);
+                        if (sit == impl_->staged_preproc.end() || sit->second.ref_count <= 0) {
+                            victim_it = lit;
+                            break;
+                        }
+                    }
+                    if (victim_it == impl_->staged_order.end()) break;
+                    impl_->staged_preproc.erase(*victim_it);
+                    impl_->staged_order.erase(victim_it);
+                }
+                StagedImageEntry entry;
+                entry.data = std::move(staged);
+                entry.ref_count = 1;
+                impl_->staged_preproc[key] = std::move(entry);
+                impl_->staged_order.push_back(key);
+            }
+            out_staged_keys.push_back(key);
+        }
+    }
+}
+
+void VisionModule::ReleaseStagedImages(const std::vector<std::string>& staged_keys)
+{
+    if (!impl_ || staged_keys.empty()) return;
+    std::lock_guard<std::mutex> stage_lock(impl_->preproc_stage_mu);
+    for (const auto& key : staged_keys) {
+        auto it = impl_->staged_preproc.find(key);
+        if (it == impl_->staged_preproc.end()) continue;
+        it->second.ref_count -= 1;
+        if (it->second.ref_count <= 0) {
+            impl_->staged_preproc.erase(it);
+            impl_->staged_order.remove(key);
+        }
+    }
+}
+
 bool VisionModule::EncodeForContent(const Content& content,
                                     const MediaInputs& media,
                                     int& out_num_media_for_tokenizer,
@@ -1592,96 +1764,135 @@ bool VisionModule::EncodeForContent(const Content& content,
             const std::string key = make_image_cache_key(cache_key_prefix_, file);
 
             if (cache_enabled_) {
-                auto it = mem_cache_enabled ? image_cache_.find(key) : image_cache_.end();
-                if (it == image_cache_.end()) {
-                    std::vector<std::vector<unsigned short>> cached_blocks;
-                    std::vector<std::vector<float>> cached_deepstack;
-                    if (disk_cache_load(cache_dir_, key, tokens_embed_size_, tokens_per_block_, deepstack_layers_, cached_blocks, cached_deepstack)) {
-                        ALOGI("vision cache hit (disk): %s", file.c_str());
-                        CachedImage ci;
-                        ci.blocks_bf16 = std::move(cached_blocks);
-                        ci.deepstack_features = std::move(cached_deepstack);
-                        if (mem_cache_enabled) {
-                            it = image_cache_.emplace(key, std::move(ci)).first;
-                            touch_cache_key(key);
-                            evict_cache_if_needed();
-                        } else {
-                            // Mem cache disabled: directly use disk cached data without keeping it.
-                            for (const auto& b : ci.blocks_bf16) out_blocks.push_back(b);
-                            if (out_deepstack_append && !ci.deepstack_features.empty()) {
-                                if (out_deepstack_append->size() != ci.deepstack_features.size()) {
-                                    err = "deepstack cache layer count mismatch";
-                                    return false;
-                                }
-                                for (size_t li = 0; li < ci.deepstack_features.size(); ++li) {
-                                    const auto& v = ci.deepstack_features[li];
-                                    (*out_deepstack_append)[li].insert((*out_deepstack_append)[li].end(), v.begin(), v.end());
-                                }
+                {
+                    std::lock_guard<std::mutex> cache_lock(impl_->cache_mu);
+                    auto it = mem_cache_enabled ? image_cache_.find(key) : image_cache_.end();
+                    if (it != image_cache_.end()) {
+                        ALOGI("vision cache hit (mem): %s", file.c_str());
+                        touch_cache_key(key);
+                        for (const auto& b : it->second.blocks_bf16) out_blocks.push_back(b);
+                        if (out_deepstack_append && !it->second.deepstack_features.empty()) {
+                            if (out_deepstack_append->size() != it->second.deepstack_features.size()) {
+                                err = "deepstack cache layer count mismatch";
+                                return false;
                             }
-                            if (adapter_->emitsImageGridThw()) out_image_grid_thw.push_back({1, grid_h, grid_w});
-                            continue;
+                            for (size_t li = 0; li < it->second.deepstack_features.size(); ++li) {
+                                const auto& v = it->second.deepstack_features[li];
+                                (*out_deepstack_append)[li].insert((*out_deepstack_append)[li].end(), v.begin(), v.end());
+                            }
                         }
+                        if (adapter_->emitsImageGridThw()) out_image_grid_thw.push_back({1, grid_h, grid_w});
+                        continue;
                     }
                 }
 
-                if (it != image_cache_.end()) {
-                    ALOGI("vision cache hit (mem): %s", file.c_str());
-                    touch_cache_key(key);
-                    for (const auto& b : it->second.blocks_bf16) out_blocks.push_back(b);
-                    if (out_deepstack_append && !it->second.deepstack_features.empty()) {
-                        if (out_deepstack_append->size() != it->second.deepstack_features.size()) {
+                std::vector<std::vector<unsigned short>> cached_blocks;
+                std::vector<std::vector<float>> cached_deepstack;
+                if (disk_cache_load(cache_dir_, key, tokens_embed_size_, tokens_per_block_, deepstack_layers_, cached_blocks, cached_deepstack)) {
+                    ALOGI("vision cache hit (disk): %s", file.c_str());
+                    for (const auto& b : cached_blocks) out_blocks.push_back(b);
+                    if (out_deepstack_append && !cached_deepstack.empty()) {
+                        if (out_deepstack_append->size() != cached_deepstack.size()) {
                             err = "deepstack cache layer count mismatch";
                             return false;
                         }
-                        for (size_t li = 0; li < it->second.deepstack_features.size(); ++li) {
-                            const auto& v = it->second.deepstack_features[li];
+                        for (size_t li = 0; li < cached_deepstack.size(); ++li) {
+                            const auto& v = cached_deepstack[li];
                             (*out_deepstack_append)[li].insert((*out_deepstack_append)[li].end(), v.begin(), v.end());
                         }
+                    }
+                    if (mem_cache_enabled) {
+                        CachedImage ci;
+                        ci.blocks_bf16 = std::move(cached_blocks);
+                        ci.deepstack_features = std::move(cached_deepstack);
+                        std::lock_guard<std::mutex> cache_lock(impl_->cache_mu);
+                        image_cache_[key] = std::move(ci);
+                        touch_cache_key(key);
+                        evict_cache_if_needed();
                     }
                     if (adapter_->emitsImageGridThw()) out_image_grid_thw.push_back({1, grid_h, grid_w});
                     continue;
                 }
             }
 
-            std::string decode_detail;
-            axcv::Mat img = imread_with_webp_fallback(file, axcv::IMREAD_COLOR, &decode_detail);
-            if (axcv::empty(img)) {
-                err = "failed to read image: " + file + " (" + file_probe_summary(file) + ")";
-                if (!decode_detail.empty()) err += " " + decode_detail;
-                return false;
+            std::shared_ptr<const StagedImagePreproc> staged_hit;
+            {
+                std::lock_guard<std::mutex> stage_lock(impl_->preproc_stage_mu);
+                auto sit = impl_->staged_preproc.find(key);
+                if (sit != impl_->staged_preproc.end() && sit->second.data) {
+                    staged_hit = sit->second.data;
+                }
             }
 
             std::vector<std::vector<unsigned short>> blocks_for_one;
             std::vector<std::vector<float>> deepstack_for_one;
             if (out_deepstack_append && deepstack_layers_ > 0) deepstack_for_one.resize((size_t)deepstack_layers_);
 
-            // Per-VLM image preprocessing -> pixel values + encode descriptor (adapter).
-            // The generic encode (encode_block_*/encode_classic_image, which owns the
-            // vision encoder) stays here.
-            ImagePreproc pp;
-            if (!adapter_->preprocessImage(img, vp_img, pp, err)) return false;
-            if (pp.mode == ImagePreproc::ClassicMat) {
-                std::vector<unsigned short> emb;
-                if (!encode_classic_image(impl_->encoder, devid, impl_->encoder_output_is_bf16,
-                                          impl_->input_is_nchw, vision_width_, vision_height_, img, emb, err))
-                    return false;
-                blocks_for_one.push_back(std::move(emb));
-            } else {
-                blocks_for_one.reserve(pp.pixel_blocks.size());
-                for (auto& pv : pp.pixel_blocks) {
+            if (staged_hit) {
+                ALOGI("vision preproc hit (async staged): %s", file.c_str());
+                const ImagePreproc& pp = staged_hit->pp;
+                if (pp.mode == ImagePreproc::ClassicMat) {
                     std::vector<unsigned short> emb;
-                    if (pp.mode == ImagePreproc::PixelU8) {
-                        if (!encode_block_u8(impl_->encoder, devid, impl_->encoder_output_is_bf16, pv, emb,
-                                             pp.collect_deepstack ? deepstack_layers_ : 0,
-                                             (pp.collect_deepstack && out_deepstack_append) ? &deepstack_for_one : nullptr,
-                                             err))
-                            return false;
-                    } else {
-                        if (!encode_block_normalized_float(impl_->encoder, devid, impl_->encoder_output_is_bf16,
-                                                          pv, emb, pp.norm_mean, pp.norm_std, 0, nullptr, err))
-                            return false;
-                    }
+                    if (!encode_classic_image_rgb(impl_->encoder, devid, impl_->encoder_output_is_bf16,
+                                                  impl_->input_is_nchw, vision_width_, vision_height_,
+                                                  staged_hit->classic_rgb, emb, err))
+                        return false;
                     blocks_for_one.push_back(std::move(emb));
+                } else {
+                    blocks_for_one.reserve(pp.pixel_blocks.size());
+                    for (const auto& pv : pp.pixel_blocks) {
+                        std::vector<unsigned short> emb;
+                        if (pp.mode == ImagePreproc::PixelU8) {
+                            if (!encode_block_u8(impl_->encoder, devid, impl_->encoder_output_is_bf16, pv, emb,
+                                                 pp.collect_deepstack ? deepstack_layers_ : 0,
+                                                 (pp.collect_deepstack && out_deepstack_append) ? &deepstack_for_one : nullptr,
+                                                 err))
+                                return false;
+                        } else {
+                            if (!encode_block_normalized_float(impl_->encoder, devid, impl_->encoder_output_is_bf16,
+                                                               pv, emb, pp.norm_mean, pp.norm_std, 0, nullptr, err))
+                                return false;
+                        }
+                        blocks_for_one.push_back(std::move(emb));
+                    }
+                }
+            } else {
+                std::string decode_detail;
+                axcv::Mat img = imread_with_webp_fallback(file, axcv::IMREAD_COLOR, &decode_detail);
+                if (axcv::empty(img)) {
+                    err = "failed to read image: " + file + " (" + file_probe_summary(file) + ")";
+                    if (!decode_detail.empty()) err += " " + decode_detail;
+                    return false;
+                }
+
+                // Per-VLM image preprocessing -> pixel values + encode descriptor (adapter).
+                // The generic encode (encode_block_*/encode_classic_image, which owns the
+                // vision encoder) stays here.
+                ImagePreproc pp;
+                if (!adapter_->preprocessImage(img, vp_img, pp, err)) return false;
+                if (pp.mode == ImagePreproc::ClassicMat) {
+                    std::vector<unsigned short> emb;
+                    if (!encode_classic_image(impl_->encoder, devid, impl_->encoder_output_is_bf16,
+                                              impl_->input_is_nchw, vision_width_, vision_height_, img, emb, err))
+                        return false;
+                    blocks_for_one.push_back(std::move(emb));
+                } else {
+                    blocks_for_one.reserve(pp.pixel_blocks.size());
+                    for (auto& pv : pp.pixel_blocks) {
+                        std::vector<unsigned short> emb;
+                        if (pp.mode == ImagePreproc::PixelU8) {
+                            if (!encode_block_u8(impl_->encoder, devid, impl_->encoder_output_is_bf16, pv, emb,
+                                                 pp.collect_deepstack ? deepstack_layers_ : 0,
+                                                 (pp.collect_deepstack && out_deepstack_append) ? &deepstack_for_one : nullptr,
+                                                 err))
+                                return false;
+                        } else {
+                            if (!encode_block_normalized_float(impl_->encoder, devid, impl_->encoder_output_is_bf16,
+                                                               pv, emb, pp.norm_mean, pp.norm_std, 0, nullptr, err))
+                                return false;
+                        }
+                        blocks_for_one.push_back(std::move(emb));
+                    }
                 }
             }
 
@@ -1692,6 +1903,7 @@ bool VisionModule::EncodeForContent(const Content& content,
                     CachedImage ci;
                     ci.blocks_bf16 = blocks_for_one;
                     ci.deepstack_features = deepstack_for_one;
+                    std::lock_guard<std::mutex> cache_lock(impl_->cache_mu);
                     image_cache_[key] = std::move(ci);
                     touch_cache_key(key);
                     evict_cache_if_needed();

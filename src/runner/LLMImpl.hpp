@@ -742,9 +742,33 @@ struct LLM::Impl : public IKvSlotHost {
         request_start_active_ = true;
     }
 
+    void MarkRequestStartAt(std::chrono::steady_clock::time_point t0)
+    {
+        request_start_time_ = t0;
+        request_start_active_ = true;
+    }
+
     void ClearRequestStart()
     {
         request_start_active_ = false;
+    }
+
+    void PreprocessMediaCpu(const std::vector<Content> &history,
+                            const std::vector<::MediaInputs> &media_inputs,
+                            std::vector<std::string> &out_staged_keys)
+    {
+        if (!vision || !vision->enabled() || media_inputs.empty()) return;
+        std::vector<vision::MediaInputs> vmins;
+        vmins.reserve(media_inputs.size());
+        for (const auto &m : media_inputs) vmins.push_back({m.content_index, m.uris});
+        vision->PrefetchImagesCpu(history, vmins, out_staged_keys);
+    }
+
+    void ReleaseStagedMediaCpu(std::vector<std::string> &staged_keys)
+    {
+        if (staged_keys.empty()) return;
+        if (vision) vision->ReleaseStagedImages(staged_keys);
+        staged_keys.clear();
     }
 
     struct AutoRequestTimingGuard

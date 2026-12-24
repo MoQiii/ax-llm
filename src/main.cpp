@@ -14,6 +14,7 @@
 #include <cmath>
 #include <optional>
 #include <mutex>
+#include <condition_variable>
 #include <random>
 #include <ctime>
 
@@ -86,6 +87,7 @@
 
 // Global variables
 static LLM g_llm;
+static std::atomic<LLM *> g_active_server_llm{nullptr};
 static openai_api::Server g_server;
 static std::atomic<bool> g_running{true};
 // In interactive mode: SIGINT/Ctrl+C stops current generation and returns to prompt.
@@ -172,6 +174,10 @@ void __sigExit(int iSigNo)
 {
     (void)iSigNo;
     g_llm.Stop();
+    if (LLM *srv_llm = g_active_server_llm.load(std::memory_order_acquire))
+    {
+        srv_llm->Stop();
+    }
 
     if (g_exit_on_sigint.load(std::memory_order_relaxed))
     {
@@ -273,6 +279,7 @@ struct ModelConfig
     LLMAttrType attr;
     int port = 8000;
     int server_timeout_ms = 300000; // 5 minutes
+    int server_max_concurrency = 4; // allows queued requests to decode/preprocess media outside g_llm_mutex
     int server_default_max_tokens = 0;
     int server_max_output_tokens = 0;
     std::string server_forced_prompt_text;
@@ -739,6 +746,10 @@ struct ModelConfig
             if (j.contains("server_timeout_ms"))
             {
                 server_timeout_ms = j["server_timeout_ms"].get<int>();
+            }
+            if (j.contains("server_max_concurrency") && j["server_max_concurrency"].is_number_integer())
+            {
+                server_max_concurrency = j["server_max_concurrency"].get<int>();
             }
             if (j.contains("server_default_max_tokens"))
             {
@@ -2717,7 +2728,27 @@ int run_server_mode(const ModelConfig &config, int port)
     }
 #endif
 
-    g_server.setMaxConcurrency(1);
+    int effective_max_concurrency = 1;
+    if (!config.is_image_generation_model())
+    {
+        effective_max_concurrency = config.server_max_concurrency;
+        if (const char *env_mc = std::getenv("AXLLM_SERVER_MAX_CONCURRENCY"); env_mc && *env_mc)
+        {
+            try
+            {
+                effective_max_concurrency = std::stoi(env_mc);
+            }
+            catch (...)
+            {
+                ALOGW("ignoring invalid AXLLM_SERVER_MAX_CONCURRENCY='%s'", env_mc);
+            }
+        }
+        effective_max_concurrency = std::clamp(effective_max_concurrency, 1, 16);
+    }
+    g_server.setMaxConcurrency(effective_max_concurrency);
+    ALOGI("server max concurrency: %d (async lock-free media preprocessing %s)",
+          effective_max_concurrency,
+          effective_max_concurrency > 1 ? "enabled" : "disabled");
     g_server.addJsonRoute("GET", "/version", [](const nlohmann::json &, nlohmann::json &out) -> int {
         const std::string commit = AXLLM_GIT_COMMIT;
         out["version"] = commit.empty() ? std::string("axllm") : "axllm-" + commit;
@@ -2895,6 +2926,87 @@ int run_server_mode(const ModelConfig &config, int port)
             ~LlmCmmGuard() { llm.Deinit(); }
         } llm_cmm_guard{llm};
 
+        // Track detached openai-api.cpp handler threads so signal shutdown waits for
+        // all in-flight lock-free preprocessors / queued handlers to drain before Deinit().
+        struct ServerInflightTracker
+        {
+            std::mutex mu;
+            std::condition_variable cv;
+            int active = 0;
+        };
+        struct InflightScope
+        {
+            std::shared_ptr<ServerInflightTracker> tracker;
+            explicit InflightScope(std::shared_ptr<ServerInflightTracker> t) : tracker(std::move(t))
+            {
+                if (tracker)
+                {
+                    std::lock_guard<std::mutex> lk(tracker->mu);
+                    ++tracker->active;
+                }
+            }
+            ~InflightScope()
+            {
+                if (tracker)
+                {
+                    {
+                        std::lock_guard<std::mutex> lk(tracker->mu);
+                        --tracker->active;
+                    }
+                    tracker->cv.notify_all();
+                }
+            }
+        };
+        auto inflight_tracker = std::make_shared<ServerInflightTracker>();
+        struct ActiveServerLlmGuard
+        {
+            std::shared_ptr<ServerInflightTracker> tracker;
+            explicit ActiveServerLlmGuard(LLM &l, std::shared_ptr<ServerInflightTracker> t) : tracker(std::move(t))
+            {
+                g_active_server_llm.store(&l, std::memory_order_release);
+            }
+            void drain()
+            {
+                g_active_server_llm.store(nullptr, std::memory_order_release);
+                if (tracker)
+                {
+                    std::unique_lock<std::mutex> lk(tracker->mu);
+                    tracker->cv.wait(lk, [&]() { return tracker->active == 0; });
+                    tracker.reset();
+                }
+            }
+            ~ActiveServerLlmGuard()
+            {
+                drain();
+            }
+        } active_server_llm_guard(llm, inflight_tracker);
+
+        struct TempFilesCleanupGuard
+        {
+            std::vector<std::string> &files;
+            ~TempFilesCleanupGuard()
+            {
+                if (!files.empty()) cleanup_temp_files(files);
+            }
+        };
+        struct StagedVisionCleanupGuard
+        {
+            LLM &llm;
+            std::vector<std::string> &keys;
+            ~StagedVisionCleanupGuard()
+            {
+                if (!keys.empty()) llm.ReleaseStagedMediaCpu(keys);
+            }
+        };
+        struct ProviderEndGuard
+        {
+            std::shared_ptr<openai_api::BaseDataProvider> provider;
+            ~ProviderEndGuard()
+            {
+                if (provider) provider->end();
+            }
+        };
+
         if (config.is_embedding_model())
         {
             const bool use_jina_prompt_prefix = normalized_key(config.attr.tokenizer_type) == "qwen3omni";
@@ -2902,15 +3014,16 @@ int run_server_mode(const ModelConfig &config, int port)
                 {"prefill_max_token_num", llm.getAttr()->prefill_max_token_num},
                 {"max_token_len", llm.getAttr()->max_token_len},
             });
-            g_server.registerEmbedding(model_name, [&llm, use_jina_prompt_prefix](const openai_api::EmbeddingRequest &req,
+            g_server.registerEmbedding(model_name, [&llm, use_jina_prompt_prefix, inflight_tracker](const openai_api::EmbeddingRequest &req,
                                                                std::shared_ptr<openai_api::BaseDataProvider> provider)
                                        {
-                if (!provider->is_writable()) {
+                InflightScope inflight_scope(inflight_tracker);
+                ProviderEndGuard provider_end_guard{provider};
+                if (!provider->is_writable() || !g_running.load(std::memory_order_relaxed)) {
                     ALOGE("provider not writable");
                     return;
                 }
                 ProviderKeepAlive keepalive(provider);
-                std::lock_guard<std::mutex> llm_lock(g_llm_mutex);
 
                 if (!req.encoding_format.empty() && req.encoding_format != "float") {
                     ALOGW("embedding encoding_format='%s' is not supported, using float", req.encoding_format.c_str());
@@ -2921,12 +3034,14 @@ int run_server_mode(const ModelConfig &config, int port)
                     std::vector<Content> history;
                     std::vector<MediaInputs> media_inputs;
                     std::vector<std::string> temp_files;
+                    TempFilesCleanupGuard temp_guard{temp_files};
+                    std::vector<std::string> staged_vision_keys;
+                    StagedVisionCleanupGuard staged_guard{llm, staged_vision_keys};
                     std::string parse_err;
                     if (!handle_api_messages(req.raw["messages"], history, &media_inputs, &temp_files, &parse_err,
                                              request_video_fps(req.raw)))
                     {
                         ALOGE("handle_api_messages failed for embeddings messages: %s", parse_err.c_str());
-                        cleanup_temp_files(temp_files);
                         keepalive.stop();
                         provider->push(openai_api::OutputChunk::Error("invalid_request_error", parse_err));
                         provider->end();
@@ -2935,18 +3050,31 @@ int run_server_mode(const ModelConfig &config, int port)
                     if (use_jina_prompt_prefix) {
                         apply_jina_embedding_prompt_prefix(history, embedding_prompt_name_from_request(req.raw));
                     }
+                    if (!provider->is_writable() || !g_running.load(std::memory_order_relaxed)) {
+                        keepalive.stop();
+                        return;
+                    }
+                    if (!media_inputs.empty()) {
+                        llm.PreprocessMediaCpu(history, media_inputs, staged_vision_keys);
+                    }
+
+                    std::lock_guard<std::mutex> llm_lock(g_llm_mutex);
+                    if (!provider->is_writable() || !g_running.load(std::memory_order_relaxed)) {
+                        keepalive.stop();
+                        return;
+                    }
 
                     std::vector<float> embedding;
-                    if (!llm.Embed(history, media_inputs, embedding))
+                    const bool embed_ok = llm.Embed(history, media_inputs, embedding);
+                    llm.ReleaseStagedMediaCpu(staged_vision_keys);
+                    if (!embed_ok)
                     {
                         ALOGE("Embed(messages) failed");
-                        cleanup_temp_files(temp_files);
                         keepalive.stop();
                         push_embedding_error(provider, llm);
                         provider->end();
                         return;
                     }
-                    cleanup_temp_files(temp_files);
 
                     std::vector<std::vector<float>> embeds;
                     embeds.push_back(std::move(embedding));
@@ -2960,6 +3088,12 @@ int run_server_mode(const ModelConfig &config, int port)
                 std::vector<std::string> inputs = req.inputs;
                 if (use_jina_prompt_prefix) {
                     apply_jina_embedding_prompt_prefix(inputs, embedding_prompt_name_from_request(req.raw));
+                }
+
+                std::lock_guard<std::mutex> llm_lock(g_llm_mutex);
+                if (!provider->is_writable() || !g_running.load(std::memory_order_relaxed)) {
+                    keepalive.stop();
+                    return;
                 }
 
                 std::vector<std::vector<float>> embeds;
@@ -3038,14 +3172,105 @@ int run_server_mode(const ModelConfig &config, int port)
 
             const bool single_image_ocr_mode = config.attr.vlm_type == VLMType::PaddleOCRVL;
             const bool hymt_translation_mode = is_hymt_translation_model(config);
-            g_server.registerChat(model_name, [&llm, config, single_image_ocr_mode, hymt_translation_mode](const openai_api::ChatRequest &req,
+            g_server.registerChat(model_name, [&llm, config, single_image_ocr_mode, hymt_translation_mode, inflight_tracker](const openai_api::ChatRequest &req,
                                                                                                             std::shared_ptr<openai_api::BaseDataProvider> provider)
                                   {
-                if (!provider->is_writable()) {
+                InflightScope inflight_scope(inflight_tracker);
+                ProviderEndGuard provider_end_guard{provider};
+                if (!provider->is_writable() || !g_running.load(std::memory_order_relaxed)) {
                     ALOGE("provider not writable");
                     return;
                 }
+                const auto req_enter_time = std::chrono::steady_clock::now();
+
+                auto push_chat_error = [&](const std::string &code, const std::string &message) {
+                    provider->push(openai_api::OutputChunk::Error(code, message));
+                    provider->end();
+                };
+
+                // Phase 1 (outside g_llm_mutex): validate grammar/JSON Schema, decode Base64/remote media URIs,
+                // normalize stateless OCR/translation payloads, and pre-decode/resize/patchify IMAGE inputs on CPU
+                // concurrently with NPU execution of the currently active request.
+                std::string req_gbnf, grammar_err;
+                if (!axllm::grammar::ResolveRequestGrammarGbnf(req.raw, req_gbnf, grammar_err))
+                {
+                    ALOGW("Reject request grammar/response_format: %s", grammar_err.c_str());
+                    push_chat_error("invalid_request_error", grammar_err);
+                    return;
+                }
+
+                std::vector<Content> history;
+                std::vector<MediaInputs> media_inputs;
+                std::vector<std::string> temp_files;
+                TempFilesCleanupGuard temp_files_guard{temp_files};
+                std::vector<std::string> staged_vision_keys;
+                StagedVisionCleanupGuard staged_vision_guard{llm, staged_vision_keys};
+
+                const bool req_has_tools = req.raw.contains("tools") && req.raw["tools"].is_array() && !req.raw["tools"].empty();
+                std::string tool_choice_mode = "auto";
+                std::string forced_tool_name;
+                if (req.raw.contains("tool_choice")) {
+                    const auto &tc = req.raw["tool_choice"];
+                    if (tc.is_string()) tool_choice_mode = tc.get<std::string>();
+                    else if (tc.is_object() && tc.contains("function") && tc["function"].is_object()) {
+                        tool_choice_mode = "function";
+                        forced_tool_name = tc["function"].value("name", std::string());
+                    }
+                }
+                const bool tools_active = req_has_tools && tool_choice_mode != "none";
+
+                if (!req.is_completion) {
+                    std::string parse_err;
+                    if (!handle_api_messages(req.messages, history, &media_inputs, &temp_files, &parse_err,
+                                             request_video_fps(req.raw))) {
+                        ALOGW("Reject chat request: %s", parse_err.c_str());
+                        push_chat_error("invalid_request_error", parse_err);
+                        return;
+                    }
+                    if (tools_active && !llm.TokenizerSupportsTools()) {
+                        push_chat_error("invalid_request_error", "This model does not support tool calling");
+                        return;
+                    }
+                    if (tools_active) {
+                        std::string force;
+                        if (tool_choice_mode == "required")
+                            force = "\n\nYou MUST call one of the provided functions to answer. Do not answer in plain text.";
+                        else if (tool_choice_mode == "function" && !forced_tool_name.empty())
+                            force = "\n\nYou MUST call the function \"" + forced_tool_name + "\" to answer. Do not answer in plain text.";
+                        for (auto it = history.rbegin(); !force.empty() && it != history.rend(); ++it) {
+                            if (it->role == USER) { it->data += force; break; }
+                        }
+                    }
+                    if (hymt_translation_mode) {
+                        std::string hymt_err;
+                        if (!normalize_hymt_translation_request(req, history, media_inputs, hymt_err)) {
+                            ALOGW("Reject HY-MT translation request: %s", hymt_err.c_str());
+                            push_chat_error("invalid_request_error", hymt_err);
+                            return;
+                        }
+                    }
+                    if (single_image_ocr_mode) {
+                        std::string ocr_err;
+                        if (!normalize_single_image_ocr_request(config, history, media_inputs, ocr_err)) {
+                            ALOGW("Reject PaddleOCR-VL request: %s", ocr_err.c_str());
+                            push_chat_error("invalid_request_error", ocr_err);
+                            return;
+                        }
+                    }
+                    if (!provider->is_writable() || !g_running.load(std::memory_order_relaxed)) {
+                        return;
+                    }
+                    if (!media_inputs.empty() && !hymt_translation_mode) {
+                        llm.PreprocessMediaCpu(history, media_inputs, staged_vision_keys);
+                    }
+                }
+
+                // Phase 2 (inside g_llm_mutex): NPU inference slot.
                 std::lock_guard<std::mutex> llm_lock(g_llm_mutex);
+                if (!provider->is_writable() || !g_running.load(std::memory_order_relaxed)) {
+                    ALOGI("Skip chat inference: client disconnected while queued or server stopping");
+                    return;
+                }
 
                 const ThinkingMode request_thinking_mode = resolve_chat_thinking_mode(config, req);
                 if (request_thinking_mode != ThinkingMode::Unspecified && !llm.TokenizerSupportsThinkingToggle())
@@ -3068,7 +3293,7 @@ int run_server_mode(const ModelConfig &config, int port)
                       thinking_mode_name(request_thinking_mode),
                       req.parsed_messages.size(),
                       req.stop.size());
-                llm.MarkRequestStart();
+                llm.MarkRequestStartAt(req_enter_time);
                 struct RequestTimingGuard {
                     LLM &llm;
                     ~RequestTimingGuard()
@@ -3121,34 +3346,20 @@ int run_server_mode(const ModelConfig &config, int port)
                     }
                 } thinking_guard(llm, request_thinking_mode);
 
-                auto push_chat_error = [&](const std::string &code, const std::string &message) {
-                    provider->push(openai_api::OutputChunk::Error(code, message));
-                    provider->end();
-                };
-
                 struct GrammarOverrideGuard {
                     LLM &llm;
                     ~GrammarOverrideGuard() { llm.ClearRequestGrammar(); }
                 } grammar_guard{llm};
 
+                if (!req_gbnf.empty())
                 {
-                    std::string req_gbnf, grammar_err;
-                    if (!axllm::grammar::ResolveRequestGrammarGbnf(req.raw, req_gbnf, grammar_err))
+                    const bool starts_in_think =
+                        !req.is_completion && llm.PromptOpensThinkingBlock();
+                    if (!llm.SetRequestGrammar(req_gbnf, starts_in_think, grammar_err))
                     {
-                        ALOGW("Reject request grammar/response_format: %s", grammar_err.c_str());
+                        ALOGW("Failed to compile request grammar: %s", grammar_err.c_str());
                         push_chat_error("invalid_request_error", grammar_err);
                         return;
-                    }
-                    if (!req_gbnf.empty())
-                    {
-                        const bool starts_in_think =
-                            !req.is_completion && llm.PromptOpensThinkingBlock();
-                        if (!llm.SetRequestGrammar(req_gbnf, starts_in_think, grammar_err))
-                        {
-                            ALOGW("Failed to compile request grammar: %s", grammar_err.c_str());
-                            push_chat_error("invalid_request_error", grammar_err);
-                            return;
-                        }
                     }
                 }
 
@@ -3159,7 +3370,7 @@ int run_server_mode(const ModelConfig &config, int port)
                     std::string text = req.echo ? req.prompt : std::string();
                     if (req.stream && !text.empty()) provider->push(openai_api::OutputChunk::TextDelta(text, req.model));
                     llm.getAttr()->runing_callback = [&](std::string str, float, void *) {
-                        if (!provider->is_writable()) { llm.Stop(); return; }
+                        if (!provider->is_writable() || !g_running.load(std::memory_order_relaxed)) { llm.Stop(); return; }
                         if (stop_filter.hit()) return;
                         const std::string out = stop_filter.push(str);
                         if (stop_filter.hit()) llm.Stop();
@@ -3195,76 +3406,24 @@ int run_server_mode(const ModelConfig &config, int port)
                     return;
                 }
 
-                std::vector<Content> history;
-                std::vector<MediaInputs> media_inputs;
-                std::vector<std::string> temp_files;
-                std::string parse_err;
-                if (!handle_api_messages(req.messages, history, &media_inputs, &temp_files, &parse_err,
-                                         request_video_fps(req.raw))) {
-                    ALOGW("Reject chat request: %s", parse_err.c_str());
-                    cleanup_temp_files(temp_files);
-                    push_chat_error("invalid_request_error", parse_err);
-                    return;
-                }
                 // serve mode does NOT inject config.system_prompt: the client controls the
                 // system message (OpenAI-compatible — no system message means no system block).
                 // config.system_prompt only applies to interactive `run` mode.
                 // Native tool calling: tools are rendered by the tokenizer (cleared again when the request
                 // ends so they never leak into the next one); tool_choice forcing is appended to the last
                 // user turn so history indices stay aligned with media_inputs.
-                const bool req_has_tools = req.raw.contains("tools") && req.raw["tools"].is_array() && !req.raw["tools"].empty();
-                std::string tool_choice_mode = "auto";
-                std::string forced_tool_name;
-                if (req.raw.contains("tool_choice")) {
-                    const auto &tc = req.raw["tool_choice"];
-                    if (tc.is_string()) tool_choice_mode = tc.get<std::string>();
-                    else if (tc.is_object() && tc.contains("function") && tc["function"].is_object()) {
-                        tool_choice_mode = "function";
-                        forced_tool_name = tc["function"].value("name", std::string());
-                    }
-                }
-                const bool tools_active = req_has_tools && tool_choice_mode != "none";
-                if (tools_active && !llm.TokenizerSupportsTools()) {
-                    cleanup_temp_files(temp_files);
-                    push_chat_error("invalid_request_error", "This model does not support tool calling");
-                    return;
-                }
                 struct ToolsGuard {
                     LLM &llm;
                     ~ToolsGuard() { llm.SetTools(std::string()); }
                 } tools_guard{llm};
                 llm.SetTools(tools_active ? req.raw["tools"].dump() : std::string());
-                if (tools_active) {
-                    std::string force;
-                    if (tool_choice_mode == "required")
-                        force = "\n\nYou MUST call one of the provided functions to answer. Do not answer in plain text.";
-                    else if (tool_choice_mode == "function" && !forced_tool_name.empty())
-                        force = "\n\nYou MUST call the function \"" + forced_tool_name + "\" to answer. Do not answer in plain text.";
-                    for (auto it = history.rbegin(); !force.empty() && it != history.rend(); ++it) {
-                        if (it->role == USER) { it->data += force; break; }
-                    }
-                }
+
                 int output_max_tokens = resolve_chat_output_max_tokens(config, req, llm.getAttr()->max_token_len);
                 if (hymt_translation_mode) {
-                    std::string hymt_err;
-                    if (!normalize_hymt_translation_request(req, history, media_inputs, hymt_err)) {
-                        ALOGW("Reject HY-MT translation request: %s", hymt_err.c_str());
-                        cleanup_temp_files(temp_files);
-                        push_chat_error("invalid_request_error", hymt_err);
-                        return;
-                    }
                     llm.ResetKVCache();
                 }
 
                 if (single_image_ocr_mode) {
-                    std::string ocr_err;
-                    if (!normalize_single_image_ocr_request(config, history, media_inputs, ocr_err)) {
-                        ALOGW("Reject PaddleOCR-VL request: %s", ocr_err.c_str());
-                        cleanup_temp_files(temp_files);
-                        push_chat_error("invalid_request_error", ocr_err);
-                        return;
-                    }
-
                     constexpr int kPaddleOcrMaxOutputTokens = 1152;
                     const int paddle_ocr_output_cap = config.server_max_output_tokens > 0
                                                           ? config.server_max_output_tokens
@@ -3345,8 +3504,8 @@ int run_server_mode(const ModelConfig &config, int port)
                         push_content(out);
                     };
                     auto callback = [&llm, provider, &stop_filter, &emit](std::string str, float token_per_sec, void *reserve) {
-                        if (!provider->is_writable()) {
-                            // client disconnected (or the request timed out): stop decoding early
+                        if (!provider->is_writable() || !g_running.load(std::memory_order_relaxed)) {
+                            // client disconnected, request timed out, or server shutting down: stop decoding early
                             llm.Stop();
                             return;
                         }
@@ -3359,6 +3518,7 @@ int run_server_mode(const ModelConfig &config, int port)
                     if (!media_inputs.empty()) llm.Run(history, media_inputs, output_max_tokens);
                     else llm.Run(history, output_max_tokens);
                     llm.getAttr()->runing_callback = nullptr;
+                    llm.ReleaseStagedMediaCpu(staged_vision_keys);
                     nlohmann::json stream_tool_calls = nlohmann::json::array();
                     if (provider->is_writable()) {
                         emit(stop_filter.flush());
@@ -3405,13 +3565,14 @@ int run_server_mode(const ModelConfig &config, int port)
                     // No streaming, but a callback still watches for stop sequences and a closed connection
                     // so decoding ends as early as it would when streaming.
                     llm.getAttr()->runing_callback = [&llm, provider, &stop_filter](std::string str, float, void *) {
-                        if (!provider->is_writable()) { llm.Stop(); return; }
+                        if (!provider->is_writable() || !g_running.load(std::memory_order_relaxed)) { llm.Stop(); return; }
                         if (!stop_filter.active() || stop_filter.hit()) return;
                         stop_filter.push(str);
                         if (stop_filter.hit()) llm.Stop();
                     };
                     auto out_history = (!media_inputs.empty()) ? llm.Run(history, media_inputs, output_max_tokens) : llm.Run(history, output_max_tokens);
                     llm.getAttr()->runing_callback = nullptr;
+                    llm.ReleaseStagedMediaCpu(staged_vision_keys);
                     std::string final_text;
                     if (!out_history.empty() && out_history.back().role == ASSISTANT) {
                         final_text = out_history.back().data;
@@ -3472,7 +3633,8 @@ int run_server_mode(const ModelConfig &config, int port)
                 provider->end(); }, options);
 
             // vLLM-compatible utility endpoints.
-            auto tokenize_handler = [&llm](const nlohmann::json &body, nlohmann::json &out) -> int {
+            auto tokenize_handler = [&llm, inflight_tracker](const nlohmann::json &body, nlohmann::json &out) -> int {
+                InflightScope inflight_scope(inflight_tracker);
                 std::lock_guard<std::mutex> llm_lock(g_llm_mutex);
                 std::vector<int> ids;
                 if (body.contains("messages")) {
@@ -3503,7 +3665,8 @@ int run_server_mode(const ModelConfig &config, int port)
                 out["tokens"] = ids;
                 return 200;
             };
-            auto detokenize_handler = [&llm](const nlohmann::json &body, nlohmann::json &out) -> int {
+            auto detokenize_handler = [&llm, inflight_tracker](const nlohmann::json &body, nlohmann::json &out) -> int {
+                InflightScope inflight_scope(inflight_tracker);
                 if (!body.contains("tokens") || !body["tokens"].is_array()) {
                     out = {{"error", {{"message", "'tokens' (array of ints) is required"}, {"type", "invalid_request_error"}}}};
                     return 400;
@@ -3527,10 +3690,12 @@ int run_server_mode(const ModelConfig &config, int port)
 
             if (has_audio_encoder)
             {
-                g_server.registerASR(model_name, [&llm](const openai_api::ASRRequest &req,
+                g_server.registerASR(model_name, [&llm, inflight_tracker](const openai_api::ASRRequest &req,
                                                         std::shared_ptr<openai_api::BaseDataProvider> provider)
                                      {
-                    if (!provider->is_writable()) {
+                    InflightScope inflight_scope(inflight_tracker);
+                    ProviderEndGuard provider_end_guard{provider};
+                    if (!provider->is_writable() || !g_running.load(std::memory_order_relaxed)) {
                         ALOGE("provider not writable");
                         return;
                     }
@@ -3601,6 +3766,7 @@ int run_server_mode(const ModelConfig &config, int port)
             g_server.setWaitTimeout(std::chrono::milliseconds(timeout_ms));
             g_server.run(port);
         }
+        active_server_llm_guard.drain();
         llm.Deinit();
     }
 
@@ -3645,6 +3811,7 @@ void print_usage(const char *program_name)
     printf("Serve options:\n");
     printf("  --port <port> Server port (default: 8000)\n");
     printf("  --server_timeout_ms <ms>  Request/queue timeout; overrides config.server_timeout_ms (default 300000)\n");
+    printf("  --server_max_concurrency <n>  Max admitted HTTP requests for async media preprocessing (default 4, env AXLLM_SERVER_MAX_CONCURRENCY)\n");
     printf("\n");
 #if USE_AXCL
     printf("Device selection (AXCL multi-card; applies to run and serve):\n");
@@ -3764,6 +3931,10 @@ int main(int argc, char *argv[])
             else if (arg == "--server_timeout_ms" && i + 1 < argc)
             {
                 config.server_timeout_ms = std::stoi(argv[++i]);
+            }
+            else if (arg == "--server_max_concurrency" && i + 1 < argc)
+            {
+                config.server_max_concurrency = std::stoi(argv[++i]);
             }
             else if (arg == "--help" || arg == "-h")
             {

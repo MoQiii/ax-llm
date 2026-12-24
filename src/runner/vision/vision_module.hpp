@@ -100,6 +100,16 @@ public:
     // tokenizer can render it.
     bool SupportsInput(ContentType type) const;
 
+    // Pre-decode and preprocess IMAGE inputs on CPU outside the global LLM inference lock,
+    // staging ready-to-encode pixel blocks / resized RGB mats in a bounded thread-safe cache.
+    // Appends staged cache keys to `out_staged_keys` so callers can release them via
+    // ReleaseStagedImages() upon completion or early abort.
+    void PrefetchImagesCpu(const std::vector<Content>& history_in,
+                           const std::vector<MediaInputs>& media_inputs,
+                           std::vector<std::string>& out_staged_keys);
+
+    void ReleaseStagedImages(const std::vector<std::string>& staged_keys);
+
     // Prepare `history_out` by filling `num_media/num_media_tokens`, then:
     // - `input_ids_out = tokenizer->encode(history_out, add_generation_prompt)`
     // - build `state_out` for multimodal injection and (optional) mRoPE position ids.

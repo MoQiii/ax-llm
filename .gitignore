@@ -15,6 +15,7 @@ scripts/windows_axcl_mingw_validate.sh
 
 # Local-only work files (keep repo clean)
 device.md
+todo/
 artifacts/
 install/
 tmp/

@@ -42,7 +42,10 @@ std::vector<std::string> LLM::SupportedInputModalities() const
     return out;
 }
 void LLM::MarkRequestStart() { impl_->MarkRequestStart(); }
+void LLM::MarkRequestStartAt(std::chrono::steady_clock::time_point t0) { impl_->MarkRequestStartAt(t0); }
 void LLM::ClearRequestStart() { impl_->ClearRequestStart(); }
+void LLM::PreprocessMediaCpu(const std::vector<Content> &history, const std::vector<MediaInputs> &media_inputs, std::vector<std::string> &out_staged_keys) { impl_->PreprocessMediaCpu(history, media_inputs, out_staged_keys); }
+void LLM::ReleaseStagedMediaCpu(std::vector<std::string> &staged_keys) { impl_->ReleaseStagedMediaCpu(staged_keys); }
 std::string LLM::GetLastError() const { return impl_->get_last_error(); }
 int LLM::GetLastPromptTokenNum() const { return impl_->get_last_prompt_token_num(); }
 int LLM::GetLastCompletionTokenNum() const { return impl_->get_last_completion_token_num(); }

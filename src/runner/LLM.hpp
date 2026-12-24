@@ -1,4 +1,5 @@
 #pragma once
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -157,7 +158,13 @@ public:
     // Input modalities this model accepts in chat: "text" plus any of "image", "video", "audio".
     std::vector<std::string> SupportedInputModalities() const;
     void MarkRequestStart();
+    void MarkRequestStartAt(std::chrono::steady_clock::time_point t0);
     void ClearRequestStart();
+    // Pre-decode and preprocess IMAGE inputs on CPU outside the global LLM inference lock.
+    void PreprocessMediaCpu(const std::vector<Content> &history,
+                            const std::vector<MediaInputs> &media_inputs,
+                            std::vector<std::string> &out_staged_keys);
+    void ReleaseStagedMediaCpu(std::vector<std::string> &staged_keys);
     std::string GetLastError() const;
     int GetLastPromptTokenNum() const;
     int GetLastCompletionTokenNum() const;
