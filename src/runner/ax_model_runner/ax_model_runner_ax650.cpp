@@ -87,6 +87,10 @@ static int prepare_io_with_alloc(AX_ENGINE_IO_INFO_T *info, AX_ENGINE_IO_T *io_d
             return ret; // 注意：此处在实际工程中应跳转到 cleanup，为简化展示直接返回
         }
         memset(buffer.pVirAddr, 0, buffer.nSize);
+        if (strategy.first == AX_ENGINE_ABST_CACHED)
+        {
+            AX_SYS_MflushCache(buffer.phyAddr, buffer.pVirAddr, buffer.nSize);
+        }
     }
 
     // Alloc Outputs
@@ -111,6 +115,10 @@ static int prepare_io_with_alloc(AX_ENGINE_IO_INFO_T *info, AX_ENGINE_IO_T *io_d
             return ret;
         }
         memset(buffer.pVirAddr, 0, buffer.nSize);
+        if (strategy.second == AX_ENGINE_ABST_CACHED)
+        {
+            AX_SYS_MflushCache(buffer.phyAddr, buffer.pVirAddr, buffer.nSize);
+        }
     }
     return 0;
 }
@@ -263,6 +271,10 @@ int ax_runner_ax650::sub_init()
                 }
                 buf.nSize = (AX_U32)want_bytes;
                 memset(buf.pVirAddr, 0, want_bytes);
+                if (!force_uncached)
+                {
+                    AX_SYS_MflushCache(buf.phyAddr, buf.pVirAddr, want_bytes);
+                }
                 ALOGD("realloc %s buffer: group0_size=%u -> max_group_size=%zu", name, old_size, want_bytes);
                 return 0;
             }

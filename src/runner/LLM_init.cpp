@@ -477,6 +477,7 @@ bool LLM::Impl::Init(LLMAttrType attr)
     this->_attr = attr;
     deinited_ = false;
     device_kv_all_zero_ = false;
+    device_kv_dirty_tokens_ = -1;
     mem_guard_.capture_sentry_baseline();
     dynamic_layer_load_enabled_ = _attr.dynamic_load_enable;
     dynamic_layer_pool_size_ = _attr.dynamic_load_pool_size;
@@ -979,6 +980,7 @@ void LLM::Impl::Deinit()
     if (deinited_) return;
     deinited_ = true;
     device_kv_all_zero_ = false;
+    device_kv_dirty_tokens_ = -1;
 #ifdef USE_AXCL
     decode_io_share_end(); // never let deinit() see a buffer shared across layers
 #endif

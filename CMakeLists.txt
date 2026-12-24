@@ -453,4 +453,11 @@ target_include_directories(grammar_sampler_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(grammar_sampler_test tokenizer)
 install(TARGETS grammar_sampler_test DESTINATION bin)
 
+# CPU stochastic sampler pre-filter & high-water-mark KV clearing unit test; no NPU or model files.
+add_executable(sampler_kv_opt_test
+    tools/sampler_kv_opt_test.cpp)
+target_include_directories(sampler_kv_opt_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/runner)
+target_link_libraries(sampler_kv_opt_test tokenizer)
+install(TARGETS sampler_kv_opt_test DESTINATION bin)
+
 install(DIRECTORY ${CMAKE_SOURCE_DIR}/scripts/ DESTINATION bin/scripts)

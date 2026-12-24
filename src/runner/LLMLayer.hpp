@@ -55,18 +55,21 @@ static inline void llm_memset(void *vir, int val, size_t n, int /*devid*/)
 }
 static inline void llm_h2d(void *vir_dst, const void *src, size_t n, int /*devid*/)
 {
-    memcpy(vir_dst, src, n);
+    if (vir_dst != src)
+        memcpy(vir_dst, src, n);
     CmmFlushRegistry::instance().flush_written(vir_dst, n);
 }
 static inline void llm_d2h(void *dst, const void *vir_src, size_t n, int /*devid*/)
 {
     CmmFlushRegistry::instance().invalidate_read(vir_src, n);
-    memcpy(dst, vir_src, n);
+    if (dst != vir_src)
+        memcpy(dst, vir_src, n);
 }
 static inline void llm_d2d(void *vir_dst, const void *vir_src, size_t n, int /*devid*/)
 {
     CmmFlushRegistry::instance().invalidate_read(vir_src, n);
-    memcpy(vir_dst, vir_src, n);
+    if (vir_dst != vir_src)
+        memcpy(vir_dst, vir_src, n);
     CmmFlushRegistry::instance().flush_written(vir_dst, n);
 }
 #define LLM_WADDR(t)      ((t).pVirAddr)

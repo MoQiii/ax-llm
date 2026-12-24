@@ -315,7 +315,7 @@ struct LLM::Impl : public IKvSlotHost {
     int  slot_decode_grpids_back() const override { return decode_grpids_.empty() ? 0 : decode_grpids_.back(); }
     int  slot_precompute_len() const override { return precompute_len; }
     void slot_reset_kv_cache() override { ResetKVCache(); }
-    void slot_invalidate_device_kv_zero() override { mark_device_kv_dirty(); }
+    void slot_invalidate_device_kv_zero() override { mark_device_kv_dirty_all(); }
     void slot_capture_decode_state(KvCacheSlot &s) override {
         s.last_history_snapshot = last_history_snapshot;
         s.last_tokens_ids = last_tokens_ids;
@@ -329,7 +329,7 @@ struct LLM::Impl : public IKvSlotHost {
         s.full_cache_has_sparse_slots = full_cache_has_sparse_slots_;
     }
     void slot_restore_decode_state(const KvCacheSlot &s) override {
-        mark_device_kv_dirty();
+        mark_device_kv_dirty_all();
         last_history_snapshot = s.last_history_snapshot;
         last_tokens_ids = s.last_tokens_ids;
         uncommitted_generated_tail_ids_ = s.uncommitted_generated_tail_ids;
@@ -345,7 +345,29 @@ struct LLM::Impl : public IKvSlotHost {
     // True iff every active device K_cache/V_cache buffer across all layers is known
     // to be zeroed (and cache-cleaned on AX650), with no writes or slot switches since.
     bool device_kv_all_zero_ = false;
-    void mark_device_kv_dirty() { device_kv_all_zero_ = false; }
+    // High-water mark of dirty token rows `[0, device_kv_dirty_tokens_)` for standard
+    // full-attention KV tensors since the last full/high-water clear. `-1` means unknown
+    // (e.g. freshly allocated CMM or slot switch), forcing a full-capacity clear once.
+    int device_kv_dirty_tokens_ = -1;
+    void mark_device_kv_dirty_all()
+    {
+        device_kv_all_zero_ = false;
+        device_kv_dirty_tokens_ = -1;
+    }
+    void mark_device_kv_dirty() { mark_device_kv_dirty_all(); }
+    void note_device_kv_dirty_tokens(int end_tokens)
+    {
+        if (end_tokens <= 0)
+        {
+            mark_device_kv_dirty_all();
+            return;
+        }
+        device_kv_all_zero_ = false;
+        if (device_kv_dirty_tokens_ >= 0 && end_tokens > device_kv_dirty_tokens_)
+        {
+            device_kv_dirty_tokens_ = end_tokens;
+        }
+    }
     // Optional per-layer attention type (for models like Qwen3.5 that mix linear/full attention).
     std::vector<bool> layer_is_linear_attn;
     std::vector<int> layer_kv_cache_sizes;
@@ -1037,6 +1059,7 @@ struct LLM::Impl : public IKvSlotHost {
             regions.push_back({addr, sz});
         };
 
+        const int dirty_toks = device_kv_dirty_tokens_;
         const int n_layers = std::min(_attr.axmodel_num, (int)llama_layers.size());
         for (int i = 0; i < n_layers; ++i)
         {
@@ -1054,12 +1077,35 @@ struct LLM::Impl : public IKvSlotHost {
                 record_region(try_get_group_input_tensor(lyr.layer, gid, "K_cache"));
                 record_region(try_get_group_input_tensor(lyr.layer, gid, "V_cache"));
             }
+
+            // Linear-attention state tensors (Qwen3.5 / MiniCPM-V-4.6) and cross-layer shared-KV
+            // staging buffers (Gemma-4, which stages at `layer_kv_cache_num` and `dst_tokens - 1`)
+            // are always cleared in full; standard full-attention KV tensors only need
+            // `[0, dirty_toks * bytes_per_tok)` cleared when the high-water mark is known.
+            size_t max_dirty_bytes = std::numeric_limits<size_t>::max();
+            if (dirty_toks >= 0 && !is_linear_layer(i) && shared_kv_source_for_layer(i) < 0)
+            {
+                const int layer_kv = kv_cache_size_for_layer(i);
+                if (layer_kv > 0)
+                {
+                    max_dirty_bytes = (size_t)dirty_toks * (size_t)layer_kv * sizeof(unsigned short);
+                }
+            }
+
             for (const auto &r : regions)
             {
-                llm_memset(r.addr, 0, r.size, devid);
+                const size_t clear_bytes = std::min(r.size, max_dirty_bytes);
+                if (clear_bytes > 0)
+                {
+                    llm_memset(r.addr, 0, clear_bytes, devid);
+                }
             }
         }
-        device_kv_all_zero_ = (n_layers > 0);
+        if (n_layers > 0)
+        {
+            device_kv_all_zero_ = true;
+            device_kv_dirty_tokens_ = 0;
+        }
     }
 
     // Zeroes full-attention KV rows in `[keep_tokens, dirty_end_tokens)` when rolling back or
@@ -1072,7 +1118,10 @@ struct LLM::Impl : public IKvSlotHost {
     {
         if (device_kv_all_zero_ || keep_tokens <= 0) return;
         const int start_tok = keep_tokens;
-        if (dirty_end_tokens <= start_tok) return;
+        const int eff_dirty_end = (device_kv_dirty_tokens_ > dirty_end_tokens)
+                                      ? device_kv_dirty_tokens_
+                                      : dirty_end_tokens;
+        if (eff_dirty_end <= start_tok) return;
 
         struct KvClearRegion
         {
@@ -1119,12 +1168,18 @@ struct LLM::Impl : public IKvSlotHost {
             for (const auto &r : regions)
             {
                 if (off_bytes >= r.size) continue;
-                const size_t end_bytes = std::min(r.size, (size_t)dirty_end_tokens * bytes_per_tok);
+                const size_t end_bytes = (device_kv_dirty_tokens_ < 0 || shared_kv_source_for_layer(i) >= 0)
+                                             ? r.size
+                                             : std::min(r.size, (size_t)eff_dirty_end * bytes_per_tok);
                 if (end_bytes > off_bytes)
                 {
                     llm_memset(static_cast<unsigned char *>(r.addr) + off_bytes, 0, end_bytes - off_bytes, devid);
                 }
             }
+        }
+        if (device_kv_dirty_tokens_ > keep_tokens)
+        {
+            device_kv_dirty_tokens_ = keep_tokens;
         }
     }
 
@@ -1176,7 +1231,7 @@ struct LLM::Impl : public IKvSlotHost {
         if (!it)
             return false;
 
-        mark_device_kv_dirty();
+        note_device_kv_dirty_tokens(token_len);
         for (int i = 0; i < _attr.axmodel_num; ++i)
         {
             if (!is_linear_layer(i)) continue;
@@ -2476,7 +2531,7 @@ struct LLM::Impl : public IKvSlotHost {
             return -1;
         }
         if (_precompute_len == 0) { clear_all_group_kv_cache_tensors(); reset_full_cache_slot_state(); ALOGI("first run"); return 0; }
-        mark_device_kv_dirty();
+        note_device_kv_dirty_tokens(_precompute_len);
         if (full_cache_valid_slots_.empty()) mark_full_cache_slots(0, _precompute_len);
         // KV always lives on the device (single context, or the active prefix-cache
         // slot's own device buffer). Just sync the cached prefix across shape groups.
